@@ -1,0 +1,6 @@
+GivenName,Surname,DisplayName,SamAccountName,UserPrincipalName,Department,Title,Manager,Description,Password
+Emma,Peeters,Emma Peeters,epeeters,epeeters@lab.local,Finance,Finance Manager,,Finance department manager,F1nance-Lab-2026!
+Julie,Claes,Julie Claes,jclaes,jclaes@lab.local,Finance,Accountant,epeeters,Finance employee,F1nance-Lab-2026!
+Thomas,Jacobs,Thomas Jacobs,tjacobs,tjacobs@lab.local,IT,IT Manager,,IT department manager,IT-Lab-2026!
+Sophie,Maes,Sophie Maes,smaes,smaes@lab.local,HR,HR Specialist,tjacobs,HR employee,HR-Lab-2026!
+Lucas,Willems,Lucas Willems,lwillems,lwillems@lab.local,Operations,Operations Engineer,tjacobs,Operations employee,Ops-Lab-2026!

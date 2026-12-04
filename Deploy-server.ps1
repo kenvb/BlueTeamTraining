@@ -1,0 +1,2173 @@
+#requires -Version 5.1
+#requires -RunAsAdministrator
+
+<#
+.SYNOPSIS
+    Creates a small Windows Server 2025 Active Directory blue-team lab.
+
+.DESCRIPTION
+    Stage 1a (only when the server name must change):
+      - Copies the script to C:\Lab.
+      - Optionally configures a static IPv4 address.
+      - Renames the server.
+      - Creates a scheduled task to resume after reboot, then reboots.
+
+    Stage 1b (server already has the requested name):
+      - Installs AD DS, DNS, and Group Policy Management.
+      - Creates a new AD forest.
+      - Creates a scheduled task to resume after reboot, then reboots.
+
+    Stage 2:
+      - Creates the lab OU and group structure.
+      - Imports human identities from CSV.
+      - Creates service accounts and a lab administrator.
+      - Configures useful Windows audit policies.
+      - Enables command-line logging in Security Event ID 4688.
+      - Enables PowerShell logging and transcription.
+      - Configures Microsoft Defender settings.
+      - Enables the built-in Windows Server 2025 Sysmon feature.
+      - Applies an optional Sysmon XML configuration.
+
+.ASSUMPTIONS
+    - Windows Server 2025.
+    - English-language Windows installation.
+    - Desktop Experience or Server Core with PowerShell.
+    - The script runs from an elevated PowerShell console.
+    - The VM is connected to an isolated lab network.
+    - No standalone Sysinternals Sysmon installation is present.
+    - users.csv remains available at the configured path after reboot.
+
+.NOTES
+    This script is intended for an isolated, disposable training lab.
+
+    The bootstrap state file temporarily contains the DSRM password.
+    Access is restricted to SYSTEM and local Administrators.
+
+.EXAMPLE
+    Set-ExecutionPolicy Bypass -Scope Process -Force
+
+    C:\Lab\Bootstrap-BlueTeamAD.ps1 `
+        -DomainName "lab.local" `
+        -NetBIOSName "LAB" `
+        -ServerName "DC01" `
+        -ConfigureNetwork `
+        -IPAddress "192.168.100.10" `
+        -PrefixLength 24 `
+        -DefaultGateway "192.168.100.1" `
+        -UpstreamDnsServer "1.1.1.1" `
+        -UserCsvPath "C:\Lab\users.csv" `
+        -SysmonConfigPath "C:\Lab\sysmonconfig.xml"
+#>
+
+[CmdletBinding()]
+param(
+    [Parameter()]
+    [ValidatePattern('^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')]
+    [string]$DomainName = "lab.local",
+
+    [Parameter()]
+    [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
+    [string]$NetBIOSName = "LAB",
+
+    [Parameter()]
+    [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
+    [string]$ServerName = "DC01",
+
+    [Parameter()]
+    [switch]$ConfigureNetwork,
+
+    [Parameter()]
+    [ValidateScript({
+        $parsedAddress = $null
+
+        if (-not [System.Net.IPAddress]::TryParse(
+            $_,
+            [ref]$parsedAddress
+        )) {
+            throw "Invalid IPv4 or IPv6 address: $_"
+        }
+
+        $true
+    })]
+    [string]$IPAddress = "192.168.100.10",
+
+    [Parameter()]
+    [ValidateRange(1, 32)]
+    [int]$PrefixLength = 24,
+
+    [Parameter()]
+    [AllowEmptyString()]
+    [string]$DefaultGateway = "192.168.100.1",
+
+    [Parameter()]
+    [AllowEmptyString()]
+    [string]$UpstreamDnsServer = "1.1.1.1",
+
+    [Parameter()]
+    [AllowEmptyString()]
+    [string]$InterfaceAlias = "",
+
+    [Parameter()]
+    [ValidateNotNullOrEmpty()]
+    [string]$UserCsvPath = "C:\Lab\users.csv",
+
+    [Parameter()]
+    [ValidateNotNullOrEmpty()]
+    [string]$LabPassword = "BlueTeam-Lab-2026!",
+
+    [Parameter()]
+    [ValidateNotNullOrEmpty()]
+    [string]$DirectoryServicesRestorePassword = "DSRM-Lab-2026!",
+
+    [Parameter()]
+    [AllowEmptyString()]
+    [string]$SysmonConfigPath = "C:\Lab\sysmonconfig.xml",
+
+    [Parameter()]
+    [switch]$SkipAutomaticReboot,
+
+    [Parameter(DontShow)]
+    [switch]$Resume
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+# ---------------------------------------------------------------------------
+# Paths and constants
+# ---------------------------------------------------------------------------
+
+$LabRoot = "C:\Lab"
+$LogPath = Join-Path $LabRoot "Bootstrap-BlueTeamAD.log"
+$TranscriptPath = Join-Path $LabRoot "Bootstrap-Transcript.txt"
+$StatePath = Join-Path $LabRoot "Bootstrap-State.json"
+$ScriptCopyPath = Join-Path $LabRoot "Bootstrap-BlueTeamAD.ps1"
+$ResumeTaskName = "Resume-BlueTeamAD-Bootstrap"
+
+# ---------------------------------------------------------------------------
+# General helper functions
+# ---------------------------------------------------------------------------
+
+function Write-LabLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Message,
+
+        [Parameter()]
+        [ValidateSet("INFO", "WARN", "ERROR")]
+        [string]$Level = "INFO"
+    )
+
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $entry = "[{0}] [{1}] {2}" -f $timestamp, $Level, $Message
+
+    Write-Host $entry
+    Add-Content -LiteralPath $LogPath -Value $entry -Encoding UTF8
+}
+
+function Test-IsDomainController {
+    [CmdletBinding()]
+    param()
+
+    try {
+        $computerSystem = Get-CimInstance `
+            -ClassName Win32_ComputerSystem `
+            -ErrorAction Stop
+
+        return $computerSystem.DomainRole -in @(4, 5)
+    }
+    catch {
+        Write-LabLog `
+            -Message "Could not determine the server domain role: $($_.Exception.Message)" `
+            -Level "WARN"
+
+        return $false
+    }
+}
+
+function Wait-ForActiveDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [ValidateRange(30, 3600)]
+        [int]$TimeoutSeconds = 600
+    )
+
+    Write-LabLog "Waiting for Active Directory Domain Services."
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+
+    do {
+        try {
+            Import-Module ActiveDirectory -ErrorAction Stop
+
+            $domain = Get-ADDomain `
+                -Identity $DomainName `
+                -ErrorAction Stop
+
+            Write-LabLog (
+                "Active Directory is available for domain {0}." -f
+                $domain.DNSRoot
+            )
+
+            return
+        }
+        catch {
+            Start-Sleep -Seconds 10
+        }
+    }
+    while ((Get-Date) -lt $deadline)
+
+    throw (
+        "Active Directory did not become available within {0} seconds." -f
+        $TimeoutSeconds
+    )
+}
+
+function Get-DomainDistinguishedName {
+    [CmdletBinding()]
+    param()
+
+    return (
+        Get-ADDomain `
+            -Identity $DomainName `
+            -ErrorAction Stop
+    ).DistinguishedName
+}
+
+# Get-ADUser/Get-ADGroup -Identity throw a terminating error for a missing
+# object, even with -ErrorAction SilentlyContinue. -Filter returns $null
+# instead, which is what the "ensure" style functions need.
+
+function Find-ADUserBySam {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SamAccountName,
+
+        [Parameter()]
+        [string[]]$Properties = @()
+    )
+
+    $escapedName = $SamAccountName.Replace("'", "''")
+
+    $parameters = @{
+        Filter      = "SamAccountName -eq '$escapedName'"
+        ErrorAction = "Stop"
+    }
+
+    if ($Properties.Count -gt 0) {
+        $parameters.Properties = $Properties
+    }
+
+    return Get-ADUser @parameters | Select-Object -First 1
+}
+
+function Find-ADGroupBySam {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SamAccountName
+    )
+
+    $escapedName = $SamAccountName.Replace("'", "''")
+
+    return Get-ADGroup `
+        -Filter "SamAccountName -eq '$escapedName'" `
+        -ErrorAction Stop |
+        Select-Object -First 1
+}
+
+# ---------------------------------------------------------------------------
+# State and resume task
+# ---------------------------------------------------------------------------
+
+function Save-BootstrapState {
+    [CmdletBinding()]
+    param()
+
+    $state = [ordered]@{
+        DomainName                       = $DomainName
+        NetBIOSName                      = $NetBIOSName
+        ServerName                       = $ServerName
+        ConfigureNetwork                 = [bool]$ConfigureNetwork
+        IPAddress                        = $IPAddress
+        PrefixLength                     = $PrefixLength
+        DefaultGateway                   = $DefaultGateway
+        UpstreamDnsServer                = $UpstreamDnsServer
+        InterfaceAlias                   = $InterfaceAlias
+        UserCsvPath                      = $UserCsvPath
+        LabPassword                      = $LabPassword
+        DirectoryServicesRestorePassword = $DirectoryServicesRestorePassword
+        SysmonConfigPath                 = $SysmonConfigPath
+    }
+
+    $state |
+        ConvertTo-Json -Depth 4 |
+        Set-Content `
+            -LiteralPath $StatePath `
+            -Encoding UTF8
+
+    & icacls.exe $StatePath /inheritance:r | Out-Null
+
+    & icacls.exe `
+        $StatePath `
+        /grant:r `
+        "SYSTEM:(F)" `
+        "Administrators:(F)" | Out-Null
+
+    Write-LabLog "Saved bootstrap state to $StatePath."
+}
+
+function Restore-BootstrapState {
+    [CmdletBinding()]
+    param()
+
+    if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
+        throw "Resume state file was not found: $StatePath"
+    }
+
+    $state = Get-Content `
+        -LiteralPath $StatePath `
+        -Raw |
+        ConvertFrom-Json
+
+    $script:DomainName = [string]$state.DomainName
+    $script:NetBIOSName = [string]$state.NetBIOSName
+    $script:ServerName = [string]$state.ServerName
+
+    $script:ConfigureNetwork = [bool]$state.ConfigureNetwork
+    $script:IPAddress = [string]$state.IPAddress
+    $script:PrefixLength = [int]$state.PrefixLength
+    $script:DefaultGateway = [string]$state.DefaultGateway
+    $script:UpstreamDnsServer = [string]$state.UpstreamDnsServer
+    $script:InterfaceAlias = [string]$state.InterfaceAlias
+
+    $script:UserCsvPath = [string]$state.UserCsvPath
+    $script:LabPassword = [string]$state.LabPassword
+
+    $script:DirectoryServicesRestorePassword =
+        [string]$state.DirectoryServicesRestorePassword
+
+    $script:SysmonConfigPath = [string]$state.SysmonConfigPath
+
+    Write-LabLog "Restored bootstrap state from $StatePath."
+}
+
+function Register-ResumeTask {
+    [CmdletBinding()]
+    param()
+
+    $taskArguments = @(
+        "-NoProfile"
+        "-NonInteractive"
+        "-ExecutionPolicy Bypass"
+        "-File `"$ScriptCopyPath`""
+        "-Resume"
+    ) -join " "
+
+    $action = New-ScheduledTaskAction `
+        -Execute "PowerShell.exe" `
+        -Argument $taskArguments
+
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+
+    $principal = New-ScheduledTaskPrincipal `
+        -UserId "SYSTEM" `
+        -LogonType ServiceAccount `
+        -RunLevel Highest
+
+    $settings = New-ScheduledTaskSettingsSet `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit (New-TimeSpan -Hours 2) `
+        -RestartCount 5 `
+        -RestartInterval (New-TimeSpan -Minutes 2)
+
+    Register-ScheduledTask `
+        -TaskName $ResumeTaskName `
+        -Action $action `
+        -Trigger $trigger `
+        -Principal $principal `
+        -Settings $settings `
+        -Force | Out-Null
+
+    Write-LabLog "Registered startup task $ResumeTaskName."
+}
+
+function Remove-ResumeTask {
+    [CmdletBinding()]
+    param()
+
+    $task = Get-ScheduledTask `
+        -TaskName $ResumeTaskName `
+        -ErrorAction SilentlyContinue
+
+    if ($null -ne $task) {
+        Unregister-ScheduledTask `
+            -TaskName $ResumeTaskName `
+            -Confirm:$false
+
+        Write-LabLog "Removed startup task $ResumeTaskName."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Network configuration
+# ---------------------------------------------------------------------------
+
+function Get-PreferredNetworkAdapter {
+    [CmdletBinding()]
+    param()
+
+    if (-not [string]::IsNullOrWhiteSpace($InterfaceAlias)) {
+        return Get-NetAdapter `
+            -Name $InterfaceAlias `
+            -ErrorAction Stop
+    }
+
+    $adapters = @(
+        Get-NetAdapter |
+            Where-Object {
+                $_.Status -eq "Up" -and
+                $_.HardwareInterface -eq $true
+            } |
+            Sort-Object -Property ifIndex
+    )
+
+    if ($adapters.Count -eq 0) {
+        throw "No active physical network adapter was found."
+    }
+
+    if ($adapters.Count -gt 1) {
+        Write-LabLog `
+            -Message (
+                ("Multiple active network adapters were found. " +
+                "Selecting '{0}'.") -f $adapters[0].Name
+            ) `
+            -Level "WARN"
+    }
+
+    return $adapters[0]
+}
+
+function Set-LabNetworkConfiguration {
+    [CmdletBinding()]
+    param()
+
+    if (-not $ConfigureNetwork.IsPresent) {
+        Write-LabLog "Static network configuration was not requested."
+        return
+    }
+
+    $adapter = Get-PreferredNetworkAdapter
+    $alias = $adapter.Name
+
+    Write-LabLog "Configuring network adapter '$alias'."
+
+    Set-NetIPInterface `
+        -InterfaceAlias $alias `
+        -AddressFamily IPv4 `
+        -Dhcp Disabled `
+        -ErrorAction Stop
+
+    Get-NetIPAddress `
+        -InterfaceAlias $alias `
+        -AddressFamily IPv4 `
+        -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.IPAddress -ne "127.0.0.1" -and
+            $_.PrefixOrigin -ne "WellKnown"
+        } |
+        Remove-NetIPAddress `
+            -Confirm:$false `
+            -ErrorAction SilentlyContinue
+
+    Get-NetRoute `
+        -InterfaceAlias $alias `
+        -AddressFamily IPv4 `
+        -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.DestinationPrefix -eq "0.0.0.0/0"
+        } |
+        Remove-NetRoute `
+            -Confirm:$false `
+            -ErrorAction SilentlyContinue
+
+    $ipParameters = @{
+        InterfaceAlias = $alias
+        IPAddress       = $IPAddress
+        PrefixLength    = $PrefixLength
+        ErrorAction     = "Stop"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($DefaultGateway)) {
+        $ipParameters.DefaultGateway = $DefaultGateway
+    }
+
+    New-NetIPAddress @ipParameters | Out-Null
+
+    Set-DnsClientServerAddress `
+        -InterfaceAlias $alias `
+        -ServerAddresses $IPAddress `
+        -ErrorAction Stop
+
+    Write-LabLog (
+        "Configured {0}/{1} on '{2}'." -f
+        $IPAddress,
+        $PrefixLength,
+        $alias
+    )
+}
+
+function Set-DnsForwarder {
+    [CmdletBinding()]
+    param()
+
+    if ([string]::IsNullOrWhiteSpace($UpstreamDnsServer)) {
+        Write-LabLog "No upstream DNS forwarder was requested."
+        return
+    }
+
+    $parsedAddress = $null
+
+    if (-not [System.Net.IPAddress]::TryParse(
+        $UpstreamDnsServer,
+        [ref]$parsedAddress
+    )) {
+        throw "Invalid upstream DNS server address: $UpstreamDnsServer"
+    }
+
+    $existingForwarders = @(
+        Get-DnsServerForwarder -ErrorAction SilentlyContinue
+    )
+
+    $existingAddresses = @(
+        foreach ($forwarder in $existingForwarders) {
+            foreach ($address in $forwarder.IPAddress) {
+                $address.IPAddressToString
+            }
+        }
+    )
+
+    if ($UpstreamDnsServer -notin $existingAddresses) {
+        Add-DnsServerForwarder `
+            -IPAddress $UpstreamDnsServer `
+            -ErrorAction Stop | Out-Null
+
+        Write-LabLog "Added DNS forwarder $UpstreamDnsServer."
+    }
+    else {
+        Write-LabLog "DNS forwarder $UpstreamDnsServer already exists."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# AD helper functions
+# ---------------------------------------------------------------------------
+
+function Ensure-OrganizationalUnit {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Name,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path
+    )
+
+    $ou = Get-ADOrganizationalUnit `
+        -LDAPFilter "(ou=$Name)" `
+        -SearchBase $Path `
+        -SearchScope OneLevel `
+        -ErrorAction SilentlyContinue
+
+    if ($null -eq $ou) {
+        $ou = New-ADOrganizationalUnit `
+            -Name $Name `
+            -Path $Path `
+            -ProtectedFromAccidentalDeletion $false `
+            -PassThru `
+            -ErrorAction Stop
+
+        Write-LabLog "Created OU '$($ou.DistinguishedName)'."
+    }
+
+    return $ou
+}
+
+function Ensure-ADGroup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Name,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path,
+
+        [Parameter()]
+        [ValidateSet("DomainLocal", "Global", "Universal")]
+        [string]$Scope = "Global",
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [string]$Description = ""
+    )
+
+    $group = Find-ADGroupBySam -SamAccountName $Name
+
+    if ($null -eq $group) {
+        $group = New-ADGroup `
+            -Name $Name `
+            -SamAccountName $Name `
+            -GroupScope $Scope `
+            -GroupCategory Security `
+            -Path $Path `
+            -Description $Description `
+            -PassThru `
+            -ErrorAction Stop
+
+        Write-LabLog "Created group '$Name'."
+    }
+
+    return $group
+}
+
+function Ensure-ADUser {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SamAccountName,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DisplayName,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path,
+
+        [Parameter(Mandatory)]
+        [securestring]$Password,
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [string]$GivenName = "",
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [string]$Surname = "",
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [string]$Description = "",
+
+        [Parameter()]
+        [switch]$PasswordNeverExpires
+    )
+
+    $user = Find-ADUserBySam -SamAccountName $SamAccountName
+
+    if ($null -eq $user) {
+        $parameters = @{
+            Name                  = $DisplayName
+            SamAccountName        = $SamAccountName
+            UserPrincipalName     = "$SamAccountName@$DomainName"
+            DisplayName           = $DisplayName
+            Path                  = $Path
+            AccountPassword       = $Password
+            Enabled               = $true
+            ChangePasswordAtLogon = $false
+            ErrorAction           = "Stop"
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($GivenName)) {
+            $parameters.GivenName = $GivenName
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Surname)) {
+            $parameters.Surname = $Surname
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Description)) {
+            $parameters.Description = $Description
+        }
+
+        if ($PasswordNeverExpires.IsPresent) {
+            $parameters.PasswordNeverExpires = $true
+        }
+
+        New-ADUser @parameters
+
+        $user = Get-ADUser `
+            -Identity $SamAccountName `
+            -ErrorAction Stop
+
+        Write-LabLog "Created user '$SamAccountName'."
+    }
+
+    return $user
+}
+
+function Add-UserToGroupIfRequired {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [Microsoft.ActiveDirectory.Management.ADUser]$User,
+
+        [Parameter(Mandatory)]
+        [Microsoft.ActiveDirectory.Management.ADGroup]$Group
+    )
+
+    $isMember = Get-ADGroupMember `
+        -Identity $Group `
+        -ErrorAction Stop |
+        Where-Object {
+            $_.DistinguishedName -eq $User.DistinguishedName
+        }
+
+    if ($null -eq $isMember) {
+        Add-ADGroupMember `
+            -Identity $Group `
+            -Members $User `
+            -ErrorAction Stop
+
+        Write-LabLog (
+            "Added '{0}' to '{1}'." -f
+            $User.SamAccountName,
+            $Group.SamAccountName
+        )
+    }
+}
+
+# ---------------------------------------------------------------------------
+# CSV user import
+# ---------------------------------------------------------------------------
+
+function Import-LabUsers {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$UsersOuDn,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$EmployeesGroupName
+    )
+
+    if (-not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) {
+        throw "User CSV was not found: $CsvPath"
+    }
+
+    Write-LabLog "Loading users from $CsvPath."
+
+    $requiredColumns = @(
+        "GivenName"
+        "Surname"
+        "DisplayName"
+        "SamAccountName"
+        "UserPrincipalName"
+        "Department"
+        "Title"
+        "Manager"
+        "Description"
+        "Password"
+    )
+
+    $users = @(
+        Import-Csv `
+            -LiteralPath $CsvPath `
+            -Encoding UTF8
+    )
+
+    if ($users.Count -eq 0) {
+        throw "User CSV contains no users."
+    }
+
+    $actualColumns = @(
+        $users[0].PSObject.Properties.Name
+    )
+
+    $missingColumns = @(
+        $requiredColumns |
+            Where-Object {
+                $_ -notin $actualColumns
+            }
+    )
+
+    if ($missingColumns.Count -gt 0) {
+        throw (
+            "CSV is missing required columns: {0}" -f
+            ($missingColumns -join ", ")
+        )
+    }
+
+    # Validate all rows before modifying AD.
+
+    $validationErrors =
+        [System.Collections.Generic.List[string]]::new()
+
+    for ($index = 0; $index -lt $users.Count; $index++) {
+        $entry = $users[$index]
+        $rowNumber = $index + 2
+
+        if ([string]::IsNullOrWhiteSpace($entry.SamAccountName)) {
+            $validationErrors.Add(
+                "Row $rowNumber has no SamAccountName."
+            )
+        }
+        elseif (
+            $entry.SamAccountName.Trim() -notmatch
+            '^[A-Za-z0-9._-]{1,20}$'
+        ) {
+            $validationErrors.Add(
+                "Row $rowNumber has an invalid SamAccountName: " +
+                "'$($entry.SamAccountName)'."
+            )
+        }
+
+        if ([string]::IsNullOrWhiteSpace($entry.GivenName)) {
+            $validationErrors.Add(
+                "Row $rowNumber has no GivenName."
+            )
+        }
+
+        if ([string]::IsNullOrWhiteSpace($entry.Surname)) {
+            $validationErrors.Add(
+                "Row $rowNumber has no Surname."
+            )
+        }
+
+        if ([string]::IsNullOrWhiteSpace($entry.DisplayName)) {
+            $validationErrors.Add(
+                "Row $rowNumber has no DisplayName."
+            )
+        }
+
+        if ([string]::IsNullOrWhiteSpace($entry.UserPrincipalName)) {
+            $validationErrors.Add(
+                "Row $rowNumber has no UserPrincipalName."
+            )
+        }
+        elseif (
+            $entry.UserPrincipalName.Trim() -notmatch
+            '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+        ) {
+            $validationErrors.Add(
+                "Row $rowNumber has an invalid UserPrincipalName: " +
+                "'$($entry.UserPrincipalName)'."
+            )
+        }
+
+        if ([string]::IsNullOrWhiteSpace($entry.Password)) {
+            $validationErrors.Add(
+                "Row $rowNumber has no Password."
+            )
+        }
+    }
+
+    $duplicateSamAccountNames = @(
+        $users |
+            Where-Object {
+                -not [string]::IsNullOrWhiteSpace(
+                    $_.SamAccountName
+                )
+            } |
+            Group-Object {
+                $_.SamAccountName.Trim().ToLowerInvariant()
+            } |
+            Where-Object {
+                $_.Count -gt 1
+            }
+    )
+
+    foreach ($duplicate in $duplicateSamAccountNames) {
+        $validationErrors.Add(
+            "Duplicate SamAccountName in CSV: '$($duplicate.Name)'."
+        )
+    }
+
+    $duplicateUserPrincipalNames = @(
+        $users |
+            Where-Object {
+                -not [string]::IsNullOrWhiteSpace(
+                    $_.UserPrincipalName
+                )
+            } |
+            Group-Object {
+                $_.UserPrincipalName.Trim().ToLowerInvariant()
+            } |
+            Where-Object {
+                $_.Count -gt 1
+            }
+    )
+
+    foreach ($duplicate in $duplicateUserPrincipalNames) {
+        $validationErrors.Add(
+            "Duplicate UserPrincipalName in CSV: " +
+            "'$($duplicate.Name)'."
+        )
+    }
+
+    if ($validationErrors.Count -gt 0) {
+        $messageLines = @(
+            "CSV validation failed:"
+            $validationErrors |
+                ForEach-Object {
+                    " - $_"
+                }
+        )
+
+        throw ($messageLines -join [Environment]::NewLine)
+    }
+
+    $employeesGroup = Get-ADGroup `
+        -Identity $EmployeesGroupName `
+        -ErrorAction Stop
+
+    # Pass 1: create or synchronize all users.
+
+    foreach ($entry in $users) {
+        $samAccountName = $entry.SamAccountName.Trim()
+        $userPrincipalName = $entry.UserPrincipalName.Trim()
+        $displayName = $entry.DisplayName.Trim()
+        $givenName = $entry.GivenName.Trim()
+        $surname = $entry.Surname.Trim()
+
+        $existingUser = Find-ADUserBySam `
+            -SamAccountName $samAccountName `
+            -Properties @(
+                "Department"
+                "Description"
+                "DisplayName"
+                "GivenName"
+                "Surname"
+                "Title"
+                "UserPrincipalName"
+            )
+
+        if ($null -eq $existingUser) {
+            $password = ConvertTo-SecureString `
+                -String $entry.Password `
+                -AsPlainText `
+                -Force
+
+            $newUserParameters = @{
+                Name                  = $displayName
+                GivenName             = $givenName
+                Surname               = $surname
+                DisplayName           = $displayName
+                SamAccountName        = $samAccountName
+                UserPrincipalName     = $userPrincipalName
+                Path                  = $UsersOuDn
+                AccountPassword       = $password
+                Enabled               = $true
+                ChangePasswordAtLogon = $false
+                ErrorAction           = "Stop"
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace(
+                $entry.Department
+            )) {
+                $newUserParameters.Department =
+                    $entry.Department.Trim()
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace(
+                $entry.Title
+            )) {
+                $newUserParameters.Title =
+                    $entry.Title.Trim()
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace(
+                $entry.Description
+            )) {
+                $newUserParameters.Description =
+                    $entry.Description.Trim()
+            }
+
+            New-ADUser @newUserParameters
+
+            Write-LabLog (
+                "Created user '{0}' ({1})." -f
+                $samAccountName,
+                $displayName
+            )
+        }
+        else {
+            $setUserParameters = @{
+                Identity          = $existingUser
+                GivenName         = $givenName
+                Surname           = $surname
+                DisplayName       = $displayName
+                UserPrincipalName = $userPrincipalName
+                ErrorAction       = "Stop"
+            }
+
+            Set-ADUser @setUserParameters
+
+            $replaceAttributes = @{}
+            $clearAttributes =
+                [System.Collections.Generic.List[string]]::new()
+
+            if ([string]::IsNullOrWhiteSpace(
+                $entry.Department
+            )) {
+                if (-not [string]::IsNullOrWhiteSpace(
+                    $existingUser.Department
+                )) {
+                    $clearAttributes.Add("department")
+                }
+            }
+            else {
+                $replaceAttributes["department"] =
+                    $entry.Department.Trim()
+            }
+
+            if ([string]::IsNullOrWhiteSpace(
+                $entry.Title
+            )) {
+                if (-not [string]::IsNullOrWhiteSpace(
+                    $existingUser.Title
+                )) {
+                    $clearAttributes.Add("title")
+                }
+            }
+            else {
+                $replaceAttributes["title"] =
+                    $entry.Title.Trim()
+            }
+
+            if ([string]::IsNullOrWhiteSpace(
+                $entry.Description
+            )) {
+                if (-not [string]::IsNullOrWhiteSpace(
+                    $existingUser.Description
+                )) {
+                    $clearAttributes.Add("description")
+                }
+            }
+            else {
+                $replaceAttributes["description"] =
+                    $entry.Description.Trim()
+            }
+
+            if ($replaceAttributes.Count -gt 0) {
+                Set-ADUser `
+                    -Identity $existingUser `
+                    -Replace $replaceAttributes `
+                    -ErrorAction Stop
+            }
+
+            if ($clearAttributes.Count -gt 0) {
+                Set-ADUser `
+                    -Identity $existingUser `
+                    -Clear $clearAttributes.ToArray() `
+                    -ErrorAction Stop
+            }
+
+            Write-LabLog "Updated existing user '$samAccountName'."
+        }
+
+        $currentUser = Get-ADUser `
+            -Identity $samAccountName `
+            -ErrorAction Stop
+
+        Add-UserToGroupIfRequired `
+            -User $currentUser `
+            -Group $employeesGroup
+    }
+
+    # Pass 2: assign manager relationships.
+
+    foreach ($entry in $users) {
+        $samAccountName = $entry.SamAccountName.Trim()
+
+        $currentUser = Get-ADUser `
+            -Identity $samAccountName `
+            -Properties Manager `
+            -ErrorAction Stop
+
+        if ([string]::IsNullOrWhiteSpace($entry.Manager)) {
+            if (-not [string]::IsNullOrWhiteSpace(
+                $currentUser.Manager
+            )) {
+                Set-ADUser `
+                    -Identity $currentUser `
+                    -Clear "manager" `
+                    -ErrorAction Stop
+
+                Write-LabLog "Cleared manager for '$samAccountName'."
+            }
+
+            continue
+        }
+
+        $managerSamAccountName = $entry.Manager.Trim()
+
+        $manager = Find-ADUserBySam `
+            -SamAccountName $managerSamAccountName
+
+        if ($null -eq $manager) {
+            Write-LabLog `
+                -Message (
+                    ("Manager '{0}' for '{1}' was not found. " +
+                    "The Manager attribute was not changed.") -f
+                    $managerSamAccountName,
+                    $samAccountName
+                ) `
+                -Level "WARN"
+
+            continue
+        }
+
+        if ($manager.SamAccountName -eq $samAccountName) {
+            Write-LabLog `
+                -Message (
+                    ("User '{0}' cannot be their own manager. " +
+                    "The Manager attribute was not changed.") -f
+                    $samAccountName
+                ) `
+                -Level "WARN"
+
+            continue
+        }
+
+        if ($currentUser.Manager -ne $manager.DistinguishedName) {
+            Set-ADUser `
+                -Identity $currentUser `
+                -Manager $manager.DistinguishedName `
+                -ErrorAction Stop
+
+            Write-LabLog (
+                "Assigned manager '{0}' to '{1}'." -f
+                $managerSamAccountName,
+                $samAccountName
+            )
+        }
+    }
+
+    Write-LabLog (
+        "Imported or synchronized {0} human identities." -f
+        $users.Count
+    )
+}
+
+# ---------------------------------------------------------------------------
+# Directory structure and lab accounts
+# ---------------------------------------------------------------------------
+
+function New-LabDirectoryStructure {
+    [CmdletBinding()]
+    param()
+
+    $domainDn = Get-DomainDistinguishedName
+
+    $labOu = Ensure-OrganizationalUnit `
+        -Name "Lab" `
+        -Path $domainDn
+
+    $usersOu = Ensure-OrganizationalUnit `
+        -Name "Users" `
+        -Path $labOu.DistinguishedName
+
+    $groupsOu = Ensure-OrganizationalUnit `
+        -Name "Groups" `
+        -Path $labOu.DistinguishedName
+
+    $serviceAccountsOu = Ensure-OrganizationalUnit `
+        -Name "Service Accounts" `
+        -Path $labOu.DistinguishedName
+
+    $workstationsOu = Ensure-OrganizationalUnit `
+        -Name "Workstations" `
+        -Path $labOu.DistinguishedName
+
+    $serversOu = Ensure-OrganizationalUnit `
+        -Name "Servers" `
+        -Path $labOu.DistinguishedName
+
+    $adminOu = Ensure-OrganizationalUnit `
+        -Name "Administrative Accounts" `
+        -Path $labOu.DistinguishedName
+
+    $employeesGroup = Ensure-ADGroup `
+        -Name "GG-Employees" `
+        -Path $groupsOu.DistinguishedName `
+        -Description "Lab employee accounts"
+
+    $helpdeskGroup = Ensure-ADGroup `
+        -Name "GG-Helpdesk" `
+        -Path $groupsOu.DistinguishedName `
+        -Description "Lab helpdesk accounts"
+
+    $socGroup = Ensure-ADGroup `
+        -Name "GG-SOC-Analysts" `
+        -Path $groupsOu.DistinguishedName `
+        -Description "Lab SOC analyst accounts"
+
+    $serverAdminsGroup = Ensure-ADGroup `
+        -Name "GG-Server-Admins" `
+        -Path $groupsOu.DistinguishedName `
+        -Description "Lab server administrator accounts"
+
+    Import-LabUsers `
+        -CsvPath $UserCsvPath `
+        -UsersOuDn $usersOu.DistinguishedName `
+        -EmployeesGroupName $employeesGroup.SamAccountName
+
+    $labSecurePassword = ConvertTo-SecureString `
+        -String $LabPassword `
+        -AsPlainText `
+        -Force
+
+    $serviceAccounts = @(
+        @{
+            SamAccountName = "svc_sql"
+            DisplayName    = "SQL Service"
+            Description    = "SQL service account"
+            SPN            = "MSSQLSvc/sql01.${DomainName}:1433"
+        }
+        @{
+            SamAccountName = "svc_backup"
+            DisplayName    = "Backup Service"
+            Description    = "Backup service account"
+            SPN            = $null
+        }
+        @{
+            SamAccountName = "svc_web"
+            DisplayName    = "Web Service"
+            Description    = "Web application service account"
+            SPN            = "HTTP/web01.${DomainName}"
+        }
+    )
+
+    foreach ($account in $serviceAccounts) {
+        $serviceUser = Ensure-ADUser `
+            -SamAccountName $account.SamAccountName `
+            -DisplayName $account.DisplayName `
+            -Path $serviceAccountsOu.DistinguishedName `
+            -Password $labSecurePassword `
+            -Description $account.Description `
+            -PasswordNeverExpires
+
+        if (-not [string]::IsNullOrWhiteSpace($account.SPN)) {
+            $serviceUser = Get-ADUser `
+                -Identity $account.SamAccountName `
+                -Properties ServicePrincipalName `
+                -ErrorAction Stop
+
+            if (
+                $account.SPN -notin
+                @($serviceUser.ServicePrincipalName)
+            ) {
+                Set-ADUser `
+                    -Identity $serviceUser `
+                    -ServicePrincipalNames @{
+                        Add = $account.SPN
+                    } `
+                    -ErrorAction Stop
+
+                Write-LabLog (
+                    "Assigned SPN '{0}' to '{1}'." -f
+                    $account.SPN,
+                    $account.SamAccountName
+                )
+            }
+        }
+    }
+
+    # The display name must not share a 3+ character token with the
+    # password (e.g. "Lab" in "BlueTeam-Lab-2026!"), otherwise the default
+    # password complexity policy rejects the password.
+    $labAdmin = Ensure-ADUser `
+        -SamAccountName "labadmin" `
+        -GivenName "Admin" `
+        -Surname "Account" `
+        -DisplayName "Admin Account" `
+        -Path $adminOu.DistinguishedName `
+        -Password $labSecurePassword `
+        -Description "Lab administrative account" `
+        -PasswordNeverExpires
+
+    $domainAdmins = Get-ADGroup `
+        -Identity "Domain Admins" `
+        -ErrorAction Stop
+
+    Add-UserToGroupIfRequired `
+        -User $labAdmin `
+        -Group $domainAdmins
+
+    Add-UserToGroupIfRequired `
+        -User $labAdmin `
+        -Group $serverAdminsGroup
+
+    Write-LabLog "Created or verified the lab directory structure."
+    Write-LabLog "Workstations OU: $($workstationsOu.DistinguishedName)"
+    Write-LabLog "Servers OU: $($serversOu.DistinguishedName)"
+    Write-LabLog "Helpdesk group: $($helpdeskGroup.SamAccountName)"
+    Write-LabLog "SOC group: $($socGroup.SamAccountName)"
+}
+
+# ---------------------------------------------------------------------------
+# Audit policy
+# ---------------------------------------------------------------------------
+
+function Set-AuditSubcategory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Name,
+
+        [Parameter()]
+        [bool]$Success = $true,
+
+        [Parameter()]
+        [bool]$Failure = $true
+    )
+
+    $successValue = if ($Success) {
+        "enable"
+    }
+    else {
+        "disable"
+    }
+
+    $failureValue = if ($Failure) {
+        "enable"
+    }
+    else {
+        "disable"
+    }
+
+    & auditpol.exe `
+        /set `
+        "/subcategory:$Name" `
+        "/success:$successValue" `
+        "/failure:$failureValue" | Out-Null
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-LabLog `
+            -Message "Could not configure audit subcategory '$Name'." `
+            -Level "WARN"
+    }
+}
+
+function Enable-AdvancedAuditPolicy {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Configuring advanced audit policy."
+
+    $auditSubcategories = @(
+        @{
+            Name    = "Credential Validation"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Kerberos Authentication Service"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Kerberos Service Ticket Operations"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Other Account Logon Events"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "User Account Management"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Computer Account Management"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Security Group Management"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Logon"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Logoff"
+            Success = $true
+            Failure = $false
+        }
+        @{
+            Name    = "Special Logon"
+            Success = $true
+            Failure = $false
+        }
+        @{
+            Name    = "Account Lockout"
+            Success = $false
+            Failure = $true
+        }
+        @{
+            Name    = "Process Creation"
+            Success = $true
+            Failure = $false
+        }
+        @{
+            Name    = "Process Termination"
+            Success = $true
+            Failure = $false
+        }
+        @{
+            Name    = "Security System Extension"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "System Integrity"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Audit Policy Change"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Authentication Policy Change"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Authorization Policy Change"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Directory Service Access"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Directory Service Changes"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Sensitive Privilege Use"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Other Object Access Events"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "File Share"
+            Success = $true
+            Failure = $true
+        }
+        @{
+            Name    = "Detailed File Share"
+            Success = $true
+            Failure = $true
+        }
+    )
+
+    foreach ($subcategory in $auditSubcategories) {
+        Set-AuditSubcategory `
+            -Name $subcategory.Name `
+            -Success $subcategory.Success `
+            -Failure $subcategory.Failure
+    }
+
+    $processAuditPath =
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit"
+
+    New-Item `
+        -Path $processAuditPath `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $processAuditPath `
+        -Name "ProcessCreationIncludeCmdLine_Enabled" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    $lsaPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
+
+    New-ItemProperty `
+        -Path $lsaPath `
+        -Name "SCENoApplyLegacyAuditPolicy" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    Write-LabLog "Advanced audit policy configured."
+}
+
+# ---------------------------------------------------------------------------
+# PowerShell logging
+# ---------------------------------------------------------------------------
+
+function Enable-PowerShellLogging {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Enabling PowerShell logging."
+
+    $powerShellPolicyRoot =
+        "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell"
+
+    $moduleLoggingPath =
+        Join-Path $powerShellPolicyRoot "ModuleLogging"
+
+    $moduleNamesPath =
+        Join-Path $moduleLoggingPath "ModuleNames"
+
+    $scriptBlockPath =
+        Join-Path $powerShellPolicyRoot "ScriptBlockLogging"
+
+    $transcriptionPath =
+        Join-Path $powerShellPolicyRoot "Transcription"
+
+    $transcriptOutputPath =
+        Join-Path $LabRoot "PowerShellTranscripts"
+
+    New-Item -Path $moduleLoggingPath -Force | Out-Null
+    New-Item -Path $moduleNamesPath -Force | Out-Null
+    New-Item -Path $scriptBlockPath -Force | Out-Null
+    New-Item -Path $transcriptionPath -Force | Out-Null
+
+    New-Item `
+        -Path $transcriptOutputPath `
+        -ItemType Directory `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $moduleLoggingPath `
+        -Name "EnableModuleLogging" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $moduleNamesPath `
+        -Name "*" `
+        -PropertyType String `
+        -Value "*" `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $scriptBlockPath `
+        -Name "EnableScriptBlockLogging" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $scriptBlockPath `
+        -Name "EnableScriptBlockInvocationLogging" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $transcriptionPath `
+        -Name "EnableTranscripting" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $transcriptionPath `
+        -Name "EnableInvocationHeader" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $transcriptionPath `
+        -Name "OutputDirectory" `
+        -PropertyType String `
+        -Value $transcriptOutputPath `
+        -Force | Out-Null
+
+    & wevtutil.exe sl `
+        "Microsoft-Windows-PowerShell/Operational" `
+        /ms:134217728
+
+    & wevtutil.exe sl `
+        "Windows PowerShell" `
+        /ms:67108864
+
+    & wevtutil.exe sl `
+        "Security" `
+        /ms:268435456
+
+    Write-LabLog "PowerShell logging configured."
+}
+
+# ---------------------------------------------------------------------------
+# Microsoft Defender
+# ---------------------------------------------------------------------------
+
+function Enable-DefenderLogging {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Configuring Microsoft Defender."
+
+    try {
+        Set-MpPreference `
+            -DisableRealtimeMonitoring $false `
+            -ErrorAction Stop
+
+        Set-MpPreference `
+            -DisableScriptScanning $false `
+            -ErrorAction Stop
+
+        Set-MpPreference `
+            -PUAProtection Enabled `
+            -ErrorAction Stop
+
+        & wevtutil.exe sl `
+            "Microsoft-Windows-Windows Defender/Operational" `
+            /ms:134217728
+
+        Write-LabLog "Microsoft Defender configuration completed."
+    }
+    catch {
+        Write-LabLog `
+            -Message (
+                "Microsoft Defender configuration failed: {0}" -f
+                $_.Exception.Message
+            ) `
+            -Level "WARN"
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Built-in Windows Server 2025 Sysmon
+# ---------------------------------------------------------------------------
+
+function Enable-LabSysmon {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Checking built-in Windows Sysmon."
+
+    $feature = $null
+
+    try {
+        $feature = Get-WindowsOptionalFeature `
+            -Online `
+            -FeatureName "Sysmon" `
+            -ErrorAction Stop
+    }
+    catch {
+        $feature = $null
+    }
+
+    if ($null -eq $feature) {
+        throw (
+            "The built-in Sysmon optional feature is not available " +
+            "on this Windows build. Install the latest cumulative " +
+            "update or use Sysinternals Sysmon instead."
+        )
+    }
+
+    $existingService = Get-Service `
+        -Name "Sysmon*" `
+        -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+
+    if (
+        $null -ne $existingService -and
+        $feature.State -ne "Enabled"
+    ) {
+        throw (
+            "A Sysmon service already exists, but the built-in " +
+            "Windows Sysmon feature is not enabled. A standalone " +
+            "Sysinternals Sysmon installation might be present. " +
+            "Remove it before continuing."
+        )
+    }
+
+    if ($feature.State -ne "Enabled") {
+        Write-LabLog "Enabling the built-in Sysmon optional feature."
+
+        $featureResult = Enable-WindowsOptionalFeature `
+            -Online `
+            -FeatureName "Sysmon" `
+            -All `
+            -NoRestart `
+            -ErrorAction Stop
+
+        Write-LabLog (
+            "Built-in Sysmon feature state: {0}." -f
+            $featureResult.State
+        )
+
+        if ($featureResult.RestartNeeded) {
+            throw (
+                "The built-in Sysmon feature was enabled but needs a " +
+                "restart. Restart the server and run this script again " +
+                "to install and configure Sysmon."
+            )
+        }
+    }
+    else {
+        Write-LabLog "The built-in Sysmon feature is already enabled."
+    }
+
+    $sysmonCommand = Get-Command `
+        -Name "sysmon.exe" `
+        -ErrorAction SilentlyContinue
+
+    if ($null -eq $sysmonCommand) {
+        $candidatePaths = @(
+            "$env:SystemRoot\System32\sysmon.exe"
+            "$env:SystemRoot\Sysmon.exe"
+        )
+
+        foreach ($candidatePath in $candidatePaths) {
+            if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
+                $sysmonCommand = Get-Item `
+                    -LiteralPath $candidatePath `
+                    -ErrorAction Stop
+
+                break
+            }
+        }
+    }
+
+    if ($null -eq $sysmonCommand) {
+        throw (
+            "The built-in Sysmon feature is enabled, but " +
+            "sysmon.exe could not be found."
+        )
+    }
+
+    if ($sysmonCommand.PSObject.Properties.Name -contains "Source") {
+        $sysmonExecutable = $sysmonCommand.Source
+    }
+    else {
+        $sysmonExecutable = $sysmonCommand.FullName
+    }
+
+    $existingService = Get-Service `
+        -Name "Sysmon*" `
+        -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+
+    $configExists =
+        -not [string]::IsNullOrWhiteSpace($SysmonConfigPath) -and
+        (Test-Path `
+            -LiteralPath $SysmonConfigPath `
+            -PathType Leaf)
+
+    if ($null -eq $existingService) {
+        if ($configExists) {
+            Write-LabLog (
+                "Installing built-in Sysmon with configuration '{0}'." -f
+                $SysmonConfigPath
+            )
+
+            & $sysmonExecutable `
+                -accepteula `
+                -i `
+                $SysmonConfigPath
+        }
+        else {
+            Write-LabLog `
+                -Message (
+                    "No Sysmon configuration file was found. " +
+                    "Installing Sysmon with its default configuration."
+                ) `
+                -Level "WARN"
+
+            & $sysmonExecutable `
+                -accepteula `
+                -i
+        }
+
+        if ($LASTEXITCODE -ne 0) {
+            throw (
+                "Sysmon installation failed with exit code {0}." -f
+                $LASTEXITCODE
+            )
+        }
+    }
+    elseif ($configExists) {
+        Write-LabLog (
+            "Updating Sysmon configuration from '{0}'." -f
+            $SysmonConfigPath
+        )
+
+        & $sysmonExecutable `
+            -c `
+            $SysmonConfigPath
+
+        if ($LASTEXITCODE -ne 0) {
+            throw (
+                "Sysmon configuration update failed with exit code {0}." -f
+                $LASTEXITCODE
+            )
+        }
+    }
+    else {
+        Write-LabLog (
+            "Sysmon is already installed. " +
+            "No configuration update was requested."
+        )
+    }
+
+    & wevtutil.exe sl `
+        "Microsoft-Windows-Sysmon/Operational" `
+        /ms:268435456
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-LabLog `
+            -Message (
+                "Could not increase the Sysmon Operational log size."
+            ) `
+            -Level "WARN"
+    }
+
+    $service = Get-Service `
+        -Name "Sysmon*" `
+        -ErrorAction Stop |
+        Select-Object -First 1
+
+    if ($service.Status -ne "Running") {
+        Start-Service `
+            -Name $service.Name `
+            -ErrorAction Stop
+
+        $service = Get-Service `
+            -Name $service.Name `
+            -ErrorAction Stop
+    }
+
+    $log = Get-WinEvent `
+        -ListLog "Microsoft-Windows-Sysmon/Operational" `
+        -ErrorAction Stop
+
+    Write-LabLog (
+        "Sysmon service '{0}' is {1}." -f
+        $service.Name,
+        $service.Status
+    )
+
+    Write-LabLog (
+        "Sysmon Operational maximum log size: {0:N0} MB." -f
+        ($log.MaximumSizeInBytes / 1MB)
+    )
+}
+
+# ---------------------------------------------------------------------------
+# Stage 1
+# ---------------------------------------------------------------------------
+
+function Invoke-StageOne {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Starting bootstrap stage 1."
+
+    if (-not (Test-Path -LiteralPath $UserCsvPath -PathType Leaf)) {
+        throw "User CSV was not found: $UserCsvPath"
+    }
+
+    if (
+        -not [string]::IsNullOrWhiteSpace($SysmonConfigPath) -and
+        -not (Test-Path `
+            -LiteralPath $SysmonConfigPath `
+            -PathType Leaf)
+    ) {
+        Write-LabLog `
+            -Message (
+                ("Sysmon configuration was not found at '{0}'. " +
+                "Sysmon will use its default configuration.") -f
+                $SysmonConfigPath
+            ) `
+            -Level "WARN"
+    }
+
+    if (
+        -not [string]::IsNullOrWhiteSpace($PSCommandPath) -and
+        $PSCommandPath -ne $ScriptCopyPath
+    ) {
+        Copy-Item `
+            -LiteralPath $PSCommandPath `
+            -Destination $ScriptCopyPath `
+            -Force
+
+        Write-LabLog "Copied bootstrap script to $ScriptCopyPath."
+    }
+    elseif (-not (Test-Path `
+        -LiteralPath $ScriptCopyPath `
+        -PathType Leaf
+    )) {
+        throw "Save this script as $ScriptCopyPath before running it."
+    }
+
+    Save-BootstrapState
+
+    # On a resume run the network was already configured before the
+    # rename reboot.
+    if (-not $Resume.IsPresent) {
+        Set-LabNetworkConfiguration
+    }
+
+    # A pending rename must be applied (reboot) before promotion,
+    # otherwise the DC can be registered under its old name.
+    if ($env:COMPUTERNAME -ne $ServerName) {
+        Write-LabLog (
+            "Renaming server from '{0}' to '{1}'." -f
+            $env:COMPUTERNAME,
+            $ServerName
+        )
+
+        Rename-Computer `
+            -NewName $ServerName `
+            -Force `
+            -ErrorAction Stop
+
+        Register-ResumeTask
+
+        Invoke-LabRestart -Reason (
+            "Rename completed. A restart is required before the " +
+            "forest is created."
+        )
+
+        return
+    }
+
+    Invoke-ForestPromotion
+}
+
+function Invoke-LabRestart {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Reason
+    )
+
+    Write-LabLog $Reason
+
+    if ($SkipAutomaticReboot.IsPresent) {
+        Write-LabLog `
+            -Message "Automatic restart was skipped." `
+            -Level "WARN"
+
+        Write-Host ""
+        Write-Host "Restart the server manually. The bootstrap resumes"
+        Write-Host "automatically after the restart:"
+        Write-Host "    Restart-Computer"
+
+        return
+    }
+
+    Restart-Computer -Force
+}
+
+function Invoke-ForestPromotion {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Installing AD DS, DNS, and Group Policy Management."
+
+    $featureResult = Install-WindowsFeature `
+        -Name @(
+            "AD-Domain-Services"
+            "DNS"
+            "GPMC"
+        ) `
+        -IncludeManagementTools `
+        -ErrorAction Stop
+
+    if (-not $featureResult.Success) {
+        throw "One or more Windows Server roles failed to install."
+    }
+
+    Register-ResumeTask
+
+    $safeModePassword = ConvertTo-SecureString `
+        -String $DirectoryServicesRestorePassword `
+        -AsPlainText `
+        -Force
+
+    Write-LabLog "Creating Active Directory forest '$DomainName'."
+
+    Install-ADDSForest `
+        -DomainName $DomainName `
+        -DomainNetbiosName $NetBIOSName `
+        -SafeModeAdministratorPassword $safeModePassword `
+        -InstallDns `
+        -CreateDnsDelegation:$false `
+        -DatabasePath "C:\Windows\NTDS" `
+        -LogPath "C:\Windows\NTDS" `
+        -SysvolPath "C:\Windows\SYSVOL" `
+        -NoRebootOnCompletion:$true `
+        -Force `
+        -ErrorAction Stop
+
+    Invoke-LabRestart -Reason (
+        "Forest creation completed. A restart is required."
+    )
+}
+
+# ---------------------------------------------------------------------------
+# Stage 2
+# ---------------------------------------------------------------------------
+
+function Invoke-StageTwo {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Starting bootstrap stage 2."
+
+    Wait-ForActiveDirectory
+    Set-DnsForwarder
+    New-LabDirectoryStructure
+    Enable-AdvancedAuditPolicy
+    Enable-PowerShellLogging
+    Enable-DefenderLogging
+
+    # Sysmon is optional: a failure here must not leave the resume task
+    # and the state file (with the DSRM password) behind.
+    try {
+        Enable-LabSysmon
+    }
+    catch {
+        Write-LabLog `
+            -Message (
+                "Sysmon setup skipped: {0}" -f
+                $_.Exception.Message
+            ) `
+            -Level "WARN"
+    }
+
+    & gpupdate.exe /force | Out-Null
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-LabLog `
+            -Message "gpupdate returned exit code $LASTEXITCODE." `
+            -Level "WARN"
+    }
+
+    Remove-ResumeTask
+
+    if (Test-Path -LiteralPath $StatePath -PathType Leaf) {
+        Remove-Item `
+            -LiteralPath $StatePath `
+            -Force
+
+        Write-LabLog "Removed bootstrap state file."
+    }
+
+    Write-LabLog "Blue-team AD bootstrap completed."
+
+    Write-Host ""
+    Write-Host "Bootstrap completed."
+    Write-Host ""
+    Write-Host "Domain:"
+    Write-Host "    $DomainName"
+    Write-Host ""
+    Write-Host "Lab administrator:"
+    Write-Host "    $NetBIOSName\labadmin"
+    Write-Host ""
+    Write-Host "User source:"
+    Write-Host "    $UserCsvPath"
+    Write-Host ""
+    Write-Host "Bootstrap log:"
+    Write-Host "    $LogPath"
+    Write-Host ""
+    Write-Host "PowerShell transcripts:"
+    Write-Host "    C:\Lab\PowerShellTranscripts"
+    Write-Host ""
+    Write-Host "Recommended verification:"
+    Write-Host "    dcdiag /v"
+    Write-Host "    Get-ADDomain"
+    Write-Host "    Get-ADUser -Filter *"
+    Write-Host "    auditpol /get /category:*"
+    Write-Host "    Get-Service Sysmon*"
+    Write-Host ""
+    Write-Host "Recommended Proxmox action:"
+    Write-Host "    Shut down the VM and create a clean snapshot."
+}
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+if (-not (Test-Path -LiteralPath $LabRoot -PathType Container)) {
+    New-Item `
+        -Path $LabRoot `
+        -ItemType Directory `
+        -Force | Out-Null
+}
+
+Start-Transcript `
+    -LiteralPath $TranscriptPath `
+    -Append `
+    -ErrorAction SilentlyContinue | Out-Null
+
+try {
+    if ($Resume.IsPresent) {
+        Restore-BootstrapState
+    }
+
+    if (Test-IsDomainController) {
+        Invoke-StageTwo
+    }
+    else {
+        Invoke-StageOne
+    }
+}
+catch {
+    Write-LabLog `
+        -Message $_.Exception.Message `
+        -Level "ERROR"
+
+    if (-not [string]::IsNullOrWhiteSpace(
+        $_.ScriptStackTrace
+    )) {
+        Write-LabLog `
+            -Message $_.ScriptStackTrace `
+            -Level "ERROR"
+    }
+
+    throw
+}
+finally {
+    Stop-Transcript `
+        -ErrorAction SilentlyContinue | Out-Null
+}
