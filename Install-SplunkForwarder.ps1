@@ -3,8 +3,9 @@
 
 <#
 .SYNOPSIS
-    Installs the Splunk Universal Forwarder and forwards the domain
-    controller's security-relevant event logs to a Splunk indexer.
+    Installs the Splunk Universal Forwarder and forwards the
+    security-relevant event logs of a domain controller or a workstation
+    to a Splunk indexer.
 
 .DESCRIPTION
     The script does these steps:
@@ -28,12 +29,17 @@
     Run the script again with other values to change the destination
     or the index. The app files are rewritten every time.
 
-    Collected logs:
+    Collected logs (only the ones that exist on the machine):
       - Security, System, Application
-      - Microsoft-Windows-Sysmon/Operational (as XML)
+      - Microsoft-Windows-Sysmon/Operational (as XML, when Sysmon is installed)
       - Microsoft-Windows-PowerShell/Operational, Windows PowerShell
       - Microsoft-Windows-Windows Defender/Operational
-      - Directory Service, DNS Server (domain controller logs)
+      - Directory Service, DNS Server (domain controller only)
+      - DNS query log file (DNS server with query logging enabled, see
+        Deploy-server.ps1), as sourcetype MSAD:NT6:DNS
+
+    The same script works on the DC and on a domain-joined workstation.
+    On a workstation, run it after Join-LabClient.ps1 and the restart.
 
 .PARAMETER SplunkServer
     IP address or host name of the Splunk indexer that receives data.
@@ -78,7 +84,7 @@
     .\Install-SplunkForwarder.ps1 -SplunkServer splunk.lab.local -InstallerPath C:\Lab\splunkforwarder.msi -Index wineventlog
 
 .NOTES
-    Run as administrator on the domain controller.
+    Run as administrator on the domain controller or workstation.
     Exit codes: 0 = success, 1 = error.
 #>
 
@@ -243,6 +249,31 @@ function Install-Forwarder {
     }
 }
 
+function Get-DnsQueryLogPath {
+    # Returns the DNS debug log file when this is a DNS server with query
+    # logging to a file enabled (see Deploy-server.ps1), otherwise $null.
+    if (-not (Get-Command -Name Get-DnsServerDiagnostics -ErrorAction SilentlyContinue)) { return $null }
+
+    try {
+        $diagnostics = Get-DnsServerDiagnostics -ErrorAction Stop
+    }
+    catch {
+        return $null
+    }
+
+    if (-not $diagnostics.EnableLoggingToFile -or [string]::IsNullOrWhiteSpace($diagnostics.LogFilePath)) {
+        Write-Log 'DNS server found, but DNS query logging to a file is off. DNS queries are not collected.' 'WARN'
+        return $null
+    }
+
+    $path = $diagnostics.LogFilePath
+    if (-not [IO.Path]::IsPathRooted($path)) {
+        # A relative path is relative to %SystemRoot%\System32\dns.
+        $path = Join-Path "$env:SystemRoot\System32\dns" $path
+    }
+    return $path
+}
+
 function Set-ForwarderConfig {
     $appLocal = Join-Path $InstallDir "etc\apps\$AppName\local"
 
@@ -286,7 +317,26 @@ server = ${SplunkServer}:$ReceiverPort
         [pscustomobject]@{ Name = 'DNS Server';                                     Xml = $false }
     )
 
+    # Only collect logs that exist on this machine. On a workstation the DC
+    # logs (Directory Service, DNS Server) are missing, and Sysmon only
+    # exists when it is installed. Run the script again after installing
+    # Sysmon to add it.
+    $collected = 0
     foreach ($log in $logs) {
+        $exists = $false
+        try {
+            $exists = [bool](Get-WinEvent -ListLog $log.Name -ErrorAction Stop)
+        }
+        catch {
+            $exists = $false
+        }
+
+        if (-not $exists) {
+            Write-Log "Event log '$($log.Name)' does not exist on this machine. Skipped."
+            continue
+        }
+
+        $collected++
         [void]$inputs.AppendLine("[WinEventLog://$($log.Name)]")
         [void]$inputs.AppendLine('disabled = 0')
         [void]$inputs.AppendLine("index = $Index")
@@ -295,6 +345,22 @@ server = ${SplunkServer}:$ReceiverPort
         [void]$inputs.AppendLine('checkpointInterval = 5')
         [void]$inputs.AppendLine("renderXml = $(if ($log.Xml) { 'true' } else { 'false' })")
         [void]$inputs.AppendLine('')
+    }
+
+    if ($collected -eq 0) { throw 'None of the event logs to collect exist on this machine.' }
+    Write-Log "Collecting $collected event logs."
+
+    $dnsLogPath = Get-DnsQueryLogPath
+    if ($dnsLogPath) {
+        # Sourcetype of the Splunk Add-on for Microsoft DNS, which parses
+        # the DNS debug log format.
+        [void]$inputs.AppendLine('# DNS query log (DNS debug logging on the DC)')
+        [void]$inputs.AppendLine("[monitor://$dnsLogPath]")
+        [void]$inputs.AppendLine('disabled = 0')
+        [void]$inputs.AppendLine("index = $Index")
+        [void]$inputs.AppendLine('sourcetype = MSAD:NT6:DNS')
+        [void]$inputs.AppendLine('')
+        Write-Log "Collecting DNS query log $dnsLogPath."
     }
 
     Write-ConfFile -Path (Join-Path $appLocal 'inputs.conf') -Content $inputs.ToString()

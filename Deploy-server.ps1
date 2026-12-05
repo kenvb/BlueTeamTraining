@@ -18,6 +18,7 @@
       - Creates a scheduled task to resume after reboot, then reboots.
 
     Stage 2:
+      - Enables DNS query logging to C:\Lab\DNSLogs\dns.log.
       - Creates the lab OU and group structure.
       - Imports human identities from CSV.
       - Creates service accounts and a lab administrator.
@@ -562,6 +563,55 @@ function Set-DnsForwarder {
     }
     else {
         Write-LabLog "DNS forwarder $UpstreamDnsServer already exists."
+    }
+}
+
+function Enable-DnsQueryLogging {
+    [CmdletBinding()]
+    param()
+
+    # Windows DNS Server does not log client queries by default. DNS debug
+    # logging writes every query and answer, with the client IP, to a text
+    # file that the Splunk forwarder reads (Install-SplunkForwarder.ps1).
+    # Without rollover, the file restarts from the beginning at its maximum
+    # size (default 500 MB); the forwarder detects that and keeps reading.
+
+    $dnsLogDirectory = Join-Path $LabRoot "DNSLogs"
+    $dnsLogPath = Join-Path $dnsLogDirectory "dns.log"
+
+    try {
+        New-Item `
+            -Path $dnsLogDirectory `
+            -ItemType Directory `
+            -Force | Out-Null
+
+        # Queries and answers, in and out, over UDP and TCP. One option from
+        # each group is required, otherwise nothing is logged.
+        Set-DnsServerDiagnostics `
+            -Queries $true `
+            -Answers $true `
+            -Notifications $false `
+            -Update $false `
+            -QuestionTransactions $true `
+            -UnmatchedResponse $false `
+            -SendPackets $true `
+            -ReceivePackets $true `
+            -UdpPackets $true `
+            -TcpPackets $true `
+            -FullPackets $false `
+            -EnableLoggingToFile $true `
+            -LogFilePath $dnsLogPath `
+            -ErrorAction Stop
+
+        Write-LabLog "DNS query logging enabled: $dnsLogPath"
+    }
+    catch {
+        Write-LabLog `
+            -Message (
+                "DNS query logging could not be enabled: {0}" -f
+                $_.Exception.Message
+            ) `
+            -Level "WARN"
     }
 }
 
@@ -2053,6 +2103,7 @@ function Invoke-StageTwo {
 
     Wait-ForActiveDirectory
     Set-DnsForwarder
+    Enable-DnsQueryLogging
     New-LabDirectoryStructure
     Enable-AdvancedAuditPolicy
     Enable-PowerShellLogging

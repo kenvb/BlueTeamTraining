@@ -1,0 +1,295 @@
+#requires -Version 5.1
+#requires -RunAsAdministrator
+
+<#
+.SYNOPSIS
+    Joins a Windows 11 client to the lab domain and prepares it for the
+    lab test users.
+
+.DESCRIPTION
+    The script does these steps:
+      1. Checks that the Windows edition can join a domain (not Home).
+      2. Points the DNS client of the active network adapter to the DC.
+      3. Checks that the domain can be found in DNS and that the clock
+         is close to the DC clock (Kerberos allows 5 minutes).
+      4. Joins the domain into the Lab\Workstations OU, and optionally
+         renames the computer in the same step.
+      5. Lab test user setup:
+           - Adds the -LocalAdmins domain users to local Administrators.
+           - Enables Remote Desktop and adds -RemoteDesktopUsers to the
+             local Remote Desktop Users group.
+         Domain users can already sign in at the console by default.
+      6. Restarts the computer.
+
+    The logging settings come from the "BlueLab Workstation Logging" GPO
+    (run New-WorkstationLoggingGpo.ps1 on the DC first). They apply at the
+    first restart after the join.
+
+    The script can run again. On an already joined computer it skips the
+    join and only does the user setup. If the user setup fails directly
+    after the join, run the script again after the restart.
+
+.PARAMETER DomainName
+    DNS name of the domain.
+
+.PARAMETER NetBIOSName
+    NetBIOS name of the domain, used for DOMAIN\user names.
+
+.PARAMETER DcIpAddress
+    IP address of the domain controller. It becomes the DNS server of
+    this client.
+
+.PARAMETER ComputerName
+    Optional new computer name (max 15 characters), e.g. WS01.
+
+.PARAMETER OUPath
+    OU for the computer account. Default: OU=Workstations,OU=Lab,<domain>.
+
+.PARAMETER Credential
+    Account that may join computers to the domain, e.g. LAB\labadmin.
+    When omitted, the script asks for it.
+
+.PARAMETER LocalAdmins
+    Domain users or groups that become local administrators.
+
+.PARAMETER RemoteDesktopUsers
+    Domain users or groups that may sign in with Remote Desktop.
+
+.PARAMETER SkipRemoteDesktop
+    Do not enable Remote Desktop.
+
+.PARAMETER SkipRestart
+    Do not restart automatically after the join.
+
+.EXAMPLE
+    .\Join-LabClient.ps1 -ComputerName WS01
+
+.EXAMPLE
+    .\Join-LabClient.ps1 -ComputerName WS01 -DcIpAddress 192.168.100.10 -LocalAdmins tjacobs, GG-Helpdesk
+
+.NOTES
+    Run as local administrator on the Windows 11 Pro/Enterprise/Education
+    client. Exit codes: 0 = success, 1 = error.
+#>
+
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')]
+    [string]$DomainName = 'lab.local',
+
+    [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
+    [string]$NetBIOSName = 'LAB',
+
+    [ValidateScript({ [System.Net.IPAddress]::TryParse($_, [ref]$null) })]
+    [string]$DcIpAddress = '192.168.100.10',
+
+    [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
+    [string]$ComputerName,
+
+    [string]$OUPath,
+
+    [pscredential]$Credential,
+
+    [string[]]$LocalAdmins = @('tjacobs'),
+
+    [string[]]$RemoteDesktopUsers = @('GG-Employees'),
+
+    [switch]$SkipRemoteDesktop,
+
+    [switch]$SkipRestart
+)
+
+$ErrorActionPreference = 'Stop'
+
+$LogFile = 'C:\Lab\Join-LabClient.log'
+if (-not (Test-Path 'C:\Lab')) { New-Item -Path 'C:\Lab' -ItemType Directory -Force | Out-Null }
+
+if (-not $OUPath) {
+    $OUPath = 'OU=Workstations,OU=Lab,' + (($DomainName.Split('.') | ForEach-Object { "DC=$_" }) -join ',')
+}
+
+# Well-known SIDs, so the script also works on non-English Windows.
+$AdministratorsSid      = 'S-1-5-32-544'
+$RemoteDesktopUsersSid  = 'S-1-5-32-555'
+
+function Write-Log {
+    param([string]$Message, [ValidateSet('INFO','WARN','ERROR')][string]$Level = 'INFO')
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -Path $LogFile -Value $line
+    switch ($Level) {
+        'ERROR' { Write-Host $line -ForegroundColor Red }
+        'WARN'  { Write-Host $line -ForegroundColor Yellow }
+        default { Write-Host $line }
+    }
+}
+
+function Test-WindowsEdition {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    Write-Log "Operating system: $($os.Caption) ($($os.Version))"
+    if ($os.Caption -match 'Home') {
+        throw 'Windows Home cannot join a domain. Use Windows 11 Pro, Enterprise or Education.'
+    }
+}
+
+function Set-DnsToDomainController {
+    $adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface })
+    if ($adapters.Count -eq 0) { throw 'No active network adapter was found.' }
+
+    foreach ($adapter in $adapters) {
+        Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $DcIpAddress
+        Write-Log "DNS server of '$($adapter.Name)' set to $DcIpAddress."
+    }
+    Clear-DnsClientCache
+}
+
+function Test-DomainReachable {
+    try {
+        $records = Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$DomainName" -Type SRV -DnsOnly -ErrorAction Stop |
+                   Where-Object { $_.Type -eq 'SRV' }
+    }
+    catch {
+        throw "Domain '$DomainName' was not found in DNS at $DcIpAddress. Check the DC IP and that the DC is running."
+    }
+    Write-Log "Found domain controller(s): $(($records.NameTarget | Sort-Object -Unique) -join ', ')"
+
+    if (-not (Test-NetConnection -ComputerName $DcIpAddress -Port 389 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+        throw "Cannot reach LDAP (TCP 389) on $DcIpAddress. Check the firewall between client and DC."
+    }
+
+    # Kerberos fails when the clocks differ by more than 5 minutes.
+    $output = & w32tm.exe /stripchart /computer:$DcIpAddress /samples:1 /dataonly 2>$null
+    $offsetLine = $output | Where-Object { $_ -match ',\s*([+-]?\d+(\.\d+)?)s' } | Select-Object -Last 1
+    if ($offsetLine -and $offsetLine -match ',\s*([+-]?\d+(\.\d+)?)s') {
+        $offset = [math]::Abs([double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture))
+        if ($offset -gt 240) {
+            Write-Log "Clock differs $([math]::Round($offset)) seconds from the DC. Fix the time first, or the join can fail." 'WARN'
+        }
+        else {
+            Write-Log "Clock offset to the DC: $([math]::Round($offset, 1)) seconds."
+        }
+    }
+    else {
+        Write-Log 'Could not measure the clock offset to the DC.' 'WARN'
+    }
+}
+
+function Join-LabDomain {
+    if (-not $Credential) {
+        $Credential = Get-Credential -UserName "$NetBIOSName\labadmin" `
+            -Message "Account that may join computers to $DomainName"
+        if (-not $Credential) { throw 'No credential was given.' }
+    }
+
+    $parameters = @{
+        DomainName  = $DomainName
+        OUPath      = $OUPath
+        Credential  = $Credential
+        Force       = $true
+        ErrorAction = 'Stop'
+    }
+    if ($ComputerName -and $ComputerName -ne $env:COMPUTERNAME) {
+        $parameters.NewName = $ComputerName
+        Write-Log "Computer is renamed from '$env:COMPUTERNAME' to '$ComputerName' during the join."
+    }
+
+    Write-Log "Joining '$DomainName' into '$OUPath'."
+    Add-Computer @parameters
+    Write-Log 'Domain join completed.'
+}
+
+function Add-DomainMemberToLocalGroup {
+    param([string]$GroupSid, [string[]]$Members)
+
+    $group = Get-LocalGroup -SID $GroupSid
+    $ok = $true
+
+    foreach ($member in $Members) {
+        $name = if ($member -match '\\') { $member } else { "$NetBIOSName\$member" }
+        try {
+            Add-LocalGroupMember -SID $GroupSid -Member $name -ErrorAction Stop
+            Write-Log "Added '$name' to local group '$($group.Name)'."
+        }
+        catch [Microsoft.PowerShell.Commands.MemberExistsException] {
+            Write-Log "'$name' is already in local group '$($group.Name)'."
+        }
+        catch {
+            Write-Log "Could not add '$name' to '$($group.Name)': $($_.Exception.Message)" 'WARN'
+            $ok = $false
+        }
+    }
+    return $ok
+}
+
+function Enable-LabRemoteDesktop {
+    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+    # Keep Network Level Authentication on.
+    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
+    # "Remote Desktop" firewall rule group, by resource name so it works in any language.
+    Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28752'
+    Write-Log 'Remote Desktop enabled (with Network Level Authentication).'
+}
+
+function Invoke-UserSetup {
+    $ok = Add-DomainMemberToLocalGroup -GroupSid $AdministratorsSid -Members $LocalAdmins
+
+    if (-not $SkipRemoteDesktop) {
+        Enable-LabRemoteDesktop
+        $ok = (Add-DomainMemberToLocalGroup -GroupSid $RemoteDesktopUsersSid -Members $RemoteDesktopUsers) -and $ok
+    }
+    return $ok
+}
+
+# --- Main ---------------------------------------------------------------------
+try {
+    Write-Log "Start. Domain '$DomainName', DC $DcIpAddress."
+    Test-WindowsEdition
+
+    $system = Get-CimInstance -ClassName Win32_ComputerSystem
+    $alreadyJoined = $system.PartOfDomain -and ($system.Domain -eq $DomainName)
+
+    if ($alreadyJoined) {
+        Write-Log "Already a member of '$DomainName'. Only the user setup runs."
+        if ($ComputerName -and $ComputerName -ne $env:COMPUTERNAME) {
+            Write-Log "Name is '$env:COMPUTERNAME', not '$ComputerName'. Rename it with Rename-Computer -DomainCredential." 'WARN'
+        }
+    }
+    elseif ($system.PartOfDomain) {
+        throw "This computer is a member of '$($system.Domain)'. Remove it from that domain first."
+    }
+    else {
+        Set-DnsToDomainController
+        Test-DomainReachable
+        Join-LabDomain
+    }
+
+    $userSetupOk = Invoke-UserSetup
+    if (-not $userSetupOk) {
+        Write-Log 'Part of the user setup failed. Run this script again after the restart to finish it.' 'WARN'
+    }
+
+    if ($alreadyJoined) {
+        Write-Log 'Done. No restart needed. Run "gpupdate /force" to refresh the logging GPO.'
+        exit 0
+    }
+
+    Write-Log 'Done. A restart is needed to finish the join and apply the logging GPO.'
+    Write-Host ''
+    Write-Host 'After the restart, sign in as a domain user (e.g. LAB\jclaes) and check:'
+    Write-Host '    gpresult /r /scope computer      (expect "BlueLab Workstation Logging")'
+    Write-Host '    auditpol /get /category:*'
+
+    if ($SkipRestart) {
+        Write-Log 'Automatic restart was skipped. Restart the computer yourself.' 'WARN'
+    }
+    else {
+        Write-Host ''
+        Write-Host 'Restarting in 15 seconds. Press Ctrl+C to cancel.'
+        Start-Sleep -Seconds 15
+        Restart-Computer -Force
+    }
+    exit 0
+}
+catch {
+    Write-Log $_.Exception.Message 'ERROR'
+    exit 1
+}
