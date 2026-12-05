@@ -22,6 +22,7 @@
       - Creates the lab OU and group structure.
       - Imports human identities from CSV.
       - Creates service accounts and a lab administrator.
+      - Sets an account lockout policy (5 attempts, 15 minutes).
       - Configures useful Windows audit policies.
       - Enables command-line logging in Security Event ID 4688.
       - Enables PowerShell logging and transcription.
@@ -144,6 +145,13 @@ $TranscriptPath = Join-Path $LabRoot "Bootstrap-Transcript.txt"
 $StatePath = Join-Path $LabRoot "Bootstrap-State.json"
 $ScriptCopyPath = Join-Path $LabRoot "Bootstrap-BlueTeamAD.ps1"
 $ResumeTaskName = "Resume-BlueTeamAD-Bootstrap"
+
+# Account lockout: lock after 5 bad passwords within 15 minutes, for 15
+# minutes. Low enough to show brute force (4740), high enough that a slow
+# password spray stays under it.
+$LockoutThreshold = 5
+$LockoutMinutes = 15
+$DefaultDomainPolicyGuid = "{31B2F340-016D-11D2-945F-00C04FB984F9}"
 
 # ---------------------------------------------------------------------------
 # General helper functions
@@ -1374,6 +1382,158 @@ function New-LabDirectoryStructure {
 }
 
 # ---------------------------------------------------------------------------
+# Account lockout policy
+# ---------------------------------------------------------------------------
+
+function Set-LabAccountLockoutPolicy {
+    [CmdletBinding()]
+    param()
+
+    # The domain lockout settings come from the Default Domain Policy GPO.
+    # Changing only the domain object (Set-ADDefaultDomainPasswordPolicy)
+    # is undone when the DC reapplies that GPO, so the GPO is updated too.
+
+    Write-LabLog (
+        "Configuring account lockout: {0} attempts, {1} minutes." -f
+        $LockoutThreshold,
+        $LockoutMinutes
+    )
+
+    $domain = Get-ADDomain -Identity $DomainName -ErrorAction Stop
+
+    $wantedValues = [ordered]@{
+        LockoutBadCount   = $LockoutThreshold
+        ResetLockoutCount = $LockoutMinutes
+        LockoutDuration   = $LockoutMinutes
+    }
+
+    $policyRoot = Join-Path `
+        "C:\Windows\SYSVOL\domain\Policies" `
+        $DefaultDomainPolicyGuid
+
+    $templatePath = Join-Path `
+        $policyRoot `
+        "MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf"
+
+    $gptIniPath = Join-Path $policyRoot "GPT.INI"
+
+    if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
+        throw "Default Domain Policy template not found: $templatePath"
+    }
+
+    # GptTmpl.inf is UTF-16 LE ("Unicode" in Windows PowerShell).
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in (Get-Content -LiteralPath $templatePath -Encoding Unicode)) {
+        $lines.Add($line)
+    }
+
+    $sectionStart = -1
+    for ($index = 0; $index -lt $lines.Count; $index++) {
+        if ($lines[$index].Trim() -eq "[System Access]") {
+            $sectionStart = $index
+            break
+        }
+    }
+
+    if ($sectionStart -lt 0) {
+        throw "The Default Domain Policy has no [System Access] section."
+    }
+
+    $sectionEnd = $lines.Count
+    for ($index = $sectionStart + 1; $index -lt $lines.Count; $index++) {
+        if ($lines[$index].TrimStart().StartsWith("[")) {
+            $sectionEnd = $index
+            break
+        }
+    }
+
+    $changed = $false
+
+    foreach ($key in $wantedValues.Keys) {
+        $newLine = "{0} = {1}" -f $key, $wantedValues[$key]
+        $found = $false
+
+        for ($index = $sectionStart + 1; $index -lt $sectionEnd; $index++) {
+            if ($lines[$index] -match "^\s*$key\s*=") {
+                $found = $true
+
+                if ($lines[$index].Trim() -ne $newLine) {
+                    $lines[$index] = $newLine
+                    $changed = $true
+                }
+
+                break
+            }
+        }
+
+        if (-not $found) {
+            $lines.Insert($sectionEnd, $newLine)
+            $sectionEnd++
+            $changed = $true
+        }
+    }
+
+    if ($changed) {
+        Set-Content `
+            -LiteralPath $templatePath `
+            -Value $lines `
+            -Encoding Unicode
+
+        # Raise the machine part of the GPO version, so the DC applies the
+        # changed template.
+        $gpoDn = "CN=$DefaultDomainPolicyGuid,CN=Policies,CN=System,$($domain.DistinguishedName)"
+
+        $gpoObject = Get-ADObject `
+            -Identity $gpoDn `
+            -Properties versionNumber `
+            -ErrorAction Stop
+
+        $version = [int]$gpoObject.versionNumber
+        $userVersion = $version -shr 16
+        $machineVersion = (($version -band 0xFFFF) + 1) -band 0xFFFF
+        $newVersion = ($userVersion -shl 16) -bor $machineVersion
+
+        Set-ADObject `
+            -Identity $gpoDn `
+            -Replace @{ versionNumber = $newVersion } `
+            -ErrorAction Stop
+
+        $gptIni = Get-Content -LiteralPath $gptIniPath -Raw
+
+        if ($gptIni -match '(?m)^Version=\d+') {
+            $gptIni = $gptIni -replace '(?m)^Version=\d+', "Version=$newVersion"
+        }
+        else {
+            $gptIni = $gptIni.TrimEnd() + "`r`nVersion=$newVersion`r`n"
+        }
+
+        Set-Content `
+            -LiteralPath $gptIniPath `
+            -Value $gptIni `
+            -Encoding ASCII `
+            -NoNewline
+
+        Write-LabLog "Updated the Default Domain Policy (version $newVersion)."
+    }
+    else {
+        Write-LabLog "The Default Domain Policy already has these lockout settings."
+    }
+
+    # Apply directly as well, so the setting is active without waiting for
+    # a Group Policy refresh.
+    $lockoutTime = New-TimeSpan -Minutes $LockoutMinutes
+
+    Set-ADDefaultDomainPasswordPolicy `
+        -Identity $domain.DNSRoot `
+        -LockoutThreshold $LockoutThreshold `
+        -LockoutDuration $lockoutTime `
+        -LockoutObservationWindow $lockoutTime `
+        -ErrorAction Stop
+
+    Write-LabLog "Account lockout policy configured."
+}
+
+# ---------------------------------------------------------------------------
 # Audit policy
 # ---------------------------------------------------------------------------
 
@@ -2105,6 +2265,7 @@ function Invoke-StageTwo {
     Set-DnsForwarder
     Enable-DnsQueryLogging
     New-LabDirectoryStructure
+    Set-LabAccountLockoutPolicy
     Enable-AdvancedAuditPolicy
     Enable-PowerShellLogging
     Enable-DefenderLogging

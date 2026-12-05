@@ -1,6 +1,31 @@
 GivenName,Surname,DisplayName,SamAccountName,UserPrincipalName,Department,Title,Manager,Description,Password
-Emma,Peeters,Emma Peeters,epeeters,epeeters@lab.local,Finance,Finance Manager,,Finance department manager,F1nance-Lab-2026!
+Emma,Peeters,Emma Peeters,epeeters,epeeters@lab.local,Finance,Finance Manager,dvanacker,Finance department manager,F1nance-Lab-2026!
 Julie,Claes,Julie Claes,jclaes,jclaes@lab.local,Finance,Accountant,epeeters,Finance employee,F1nance-Lab-2026!
-Thomas,Jacobs,Thomas Jacobs,tjacobs,tjacobs@lab.local,IT,IT Manager,,IT department manager,IT-Lab-2026!
+Thomas,Jacobs,Thomas Jacobs,tjacobs,tjacobs@lab.local,IT,IT Manager,dvanacker,IT department manager,IT-Lab-2026!
 Sophie,Maes,Sophie Maes,smaes,smaes@lab.local,HR,HR Specialist,tjacobs,HR employee,HR-Lab-2026!
 Lucas,Willems,Lucas Willems,lwillems,lwillems@lab.local,Operations,Operations Engineer,tjacobs,Operations employee,Ops-Lab-2026!
+Dirk,Van Acker,Dirk Van Acker,dvanacker,dvanacker@lab.local,Management,Chief Executive Officer,,Chief executive,PoesPoes123!
+Lotte,Bosmans,Lotte Bosmans,lbosmans,lbosmans@lab.local,Management,Executive Assistant,dvanacker,Assistant to the CEO,BillyMijnHond1!
+Nathalie,Coppens,Nathalie Coppens,ncoppens,ncoppens@lab.local,Legal,Legal Counsel,dvanacker,Legal department,NeverHackThis1$
+Marc,De Smet,Marc De Smet,mdesmet,mdesmet@lab.local,Finance,Senior Accountant,epeeters,Finance employee,JefkeInWonderland1$
+Nina,Janssens,Nina Janssens,njanssens,njanssens@lab.local,Finance,Payroll Officer,epeeters,Finance employee,JGiso4Jr-y6pmFPl
+Bart,Goossens,Bart Goossens,bgoossens,bgoossens@lab.local,Finance,Accounts Payable Clerk,epeeters,Finance employee,Password1!!!
+Arne,Vermeulen,Arne Vermeulen,avermeulen,avermeulen@lab.local,IT,System Administrator,tjacobs,IT employee,Password1!!!
+Kevin,Dubois,Kevin Dubois,kdubois,kdubois@lab.local,IT,Helpdesk Technician,tjacobs,IT helpdesk,Password1!!!
+Jana,Lambert,Jana Lambert,jlambert,jlambert@lab.local,IT,Helpdesk Technician,tjacobs,IT helpdesk,Oz9m5#a1UlI1Brlj
+Robin,Mertens,Robin Mertens,rmertens,rmertens@lab.local,IT,Network Engineer,tjacobs,IT employee,Password1!!!$
+Elise,Wouters,Elise Wouters,ewouters,ewouters@lab.local,IT,Security Analyst,tjacobs,SOC analyst,-lVWXJJt8q-ZcKXX
+Ines,Martens,Ines Martens,imartens,imartens@lab.local,HR,HR Manager,dvanacker,HR department manager,y7YsEhfx5J-L*wj+
+Lien,Pauwels,Lien Pauwels,lpauwels,lpauwels@lab.local,HR,Recruiter,imartens,HR employee,Autumn2026!
+Hanne,De Clercq,Hanne De Clercq,hdeclercq,hdeclercq@lab.local,HR,HR Assistant,imartens,HR employee,Winter2026!
+Wim,Van Damme,Wim Van Damme,wvandamme,wvandamme@lab.local,Sales,Sales Manager,dvanacker,Sales department manager,Autumn2026!
+Anke,Lievens,Anke Lievens,alievens,alievens@lab.local,Sales,Account Manager,wvandamme,Sales employee,Z#iC!%!iKo45jCa0
+Stijn,De Cock,Stijn De Cock,sdecock,sdecock@lab.local,Sales,Account Manager,wvandamme,Sales employee,Autumn2026!
+Tom,Michiels,Tom Michiels,tmichiels,tmichiels@lab.local,Sales,Sales Representative,wvandamme,Sales employee,Welcome2026!
+Febe,De Smedt,Febe De Smedt,fdesmedt,fdesmedt@lab.local,Sales,Sales Intern,wvandamme,Sales intern,Welcome2026!
+Charlotte,De Wilde,Charlotte De Wilde,cdewilde,cdewilde@lab.local,Marketing,Marketing Manager,dvanacker,Marketing department manager,Spring2026!!
+Maarten,Hermans,Maarten Hermans,mhermans,mhermans@lab.local,Marketing,Content Specialist,cdewilde,Marketing employee,Spring2026!
+Vera,De Boeck,Vera De Boeck,vdeboeck,vdeboeck@lab.local,Marketing,Graphic Designer,cdewilde,Marketing employee,Spring2026!
+Pieter,Deckers,Pieter Deckers,pdeckers,pdeckers@lab.local,Operations,Operations Manager,dvanacker,Operations department manager,812XbYiU+ulFUdgZ
+Yana,Lemmens,Yana Lemmens,ylemmens,ylemmens@lab.local,Operations,Logistics Coordinator,pdeckers,Operations employee,Winter2026!
+Glenn,Verstraeten,Glenn Verstraeten,gverstraeten,gverstraeten@lab.local,Operations,Warehouse Supervisor,pdeckers,Operations employee,Winter2026!
