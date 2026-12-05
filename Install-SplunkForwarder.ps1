@@ -12,6 +12,8 @@
            a. -InstallerPath, when given.
            b. -DownloadUrl, when given (downloaded to C:\Lab\Splunk).
            c. A splunkforwarder-*.msi file next to this script.
+           d. The default download URL (Universal Forwarder 10.6.2.5).
+         A finished download in C:\Lab\Splunk is reused on the next run.
       2. Optional: checks the SHA256 hash and always checks the
          Authenticode signature of the MSI.
       3. Installs the forwarder silently (skipped when it is already
@@ -44,7 +46,8 @@
     Path to a Universal Forwarder MSI that you already downloaded.
 
 .PARAMETER DownloadUrl
-    Direct download link of the Universal Forwarder MSI. Copy it from
+    Direct download link of the Universal Forwarder MSI. The default is
+    version 10.6.2.5. For another version, copy the link from
     splunk.com > Universal Forwarder > Windows 64-bit > "Copy wget link".
     The link looks like:
     https://download.splunk.com/products/universalforwarder/releases/<version>/windows/splunkforwarder-<version>-<build>-windows-x64.msi
@@ -93,7 +96,7 @@ param(
 
     [Parameter(ParameterSetName = 'Url')]
     [ValidatePattern('^https://')]
-    [string]$DownloadUrl,
+    [string]$DownloadUrl = 'https://download.splunk.com/products/universalforwarder/releases/10.6.2.5/windows/splunkforwarder-10.6.2.5-b07ce3b48d58-windows-x64.msi',
 
     [string]$ExpectedSha256,
 
@@ -106,6 +109,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# An explicit -DownloadUrl wins over an MSI next to the script; the default
+# URL is only used when no local MSI is found.
+$DownloadUrlGiven = $PSBoundParameters.ContainsKey('DownloadUrl')
 
 # --- Paths and constants ------------------------------------------------------
 $WorkDir     = 'C:\Lab\Splunk'
@@ -145,26 +152,33 @@ function Get-ForwarderMsi {
         return (Resolve-Path -LiteralPath $InstallerPath).Path
     }
 
-    if ($DownloadUrl) {
-        $fileName = [IO.Path]::GetFileName(([uri]$DownloadUrl).AbsolutePath)
-        if ($fileName -notlike '*.msi') { $fileName = 'splunkforwarder.msi' }
-        $target = Join-Path $WorkDir $fileName
+    if (-not $DownloadUrlGiven) {
+        $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+        $found = Get-ChildItem -Path $scriptDir -Filter 'splunkforwarder-*.msi' -File -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($found) {
+            Write-Log "Using the MSI next to the script: $($found.FullName)"
+            return $found.FullName
+        }
+    }
 
-        Write-Log "Downloading $DownloadUrl"
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $ProgressPreference = 'SilentlyContinue'   # Much faster in Windows PowerShell 5.1
-        Invoke-WebRequest -Uri $DownloadUrl -OutFile $target -UseBasicParsing -TimeoutSec 600
+    $fileName = [IO.Path]::GetFileName(([uri]$DownloadUrl).AbsolutePath)
+    if ($fileName -notlike '*.msi') { $fileName = 'splunkforwarder.msi' }
+    $target = Join-Path $WorkDir $fileName
+
+    # Reuse an earlier complete download (the MSI is ~380 MB).
+    if ((Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).Length -gt 10MB) {
+        Write-Log "Using the earlier download: $target"
         return $target
     }
 
-    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-    $found = Get-ChildItem -Path $scriptDir -Filter 'splunkforwarder-*.msi' -File -ErrorAction SilentlyContinue |
-             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $found) {
-        throw ("No installer found. Put a splunkforwarder-*.msi next to this script, " +
-               "or use -InstallerPath or -DownloadUrl.")
-    }
-    return $found.FullName
+    Write-Log "Downloading $DownloadUrl"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $ProgressPreference = 'SilentlyContinue'   # Much faster in Windows PowerShell 5.1
+    $partial = "$target.partial"
+    Invoke-WebRequest -Uri $DownloadUrl -OutFile $partial -UseBasicParsing -TimeoutSec 1800
+    Move-Item -LiteralPath $partial -Destination $target -Force
+    return $target
 }
 
 function Test-ForwarderMsi {
