@@ -1435,11 +1435,7 @@ function Enable-AdvancedAuditPolicy {
             Success = $true
             Failure = $false
         }
-        @{
-            Name    = "Process Termination"
-            Success = $true
-            Failure = $false
-        }
+        # Process Termination (4689) is left off: high volume, low value.
         @{
             Name    = "Security System Extension"
             Success = $true
@@ -1490,11 +1486,9 @@ function Enable-AdvancedAuditPolicy {
             Success = $true
             Failure = $true
         }
-        @{
-            Name    = "Detailed File Share"
-            Success = $true
-            Failure = $true
-        }
+        # Detailed File Share (5145) is left off: on a DC it logs every
+        # SYSVOL/NETLOGON file read during each Group Policy refresh.
+        # "File Share" (5140) above still logs which shares are accessed.
     )
 
     foreach ($subcategory in $auditSubcategories) {
@@ -1589,11 +1583,14 @@ function Enable-PowerShellLogging {
         -Value 1 `
         -Force | Out-Null
 
+    # Invocation logging (4105/4106) only adds start/stop events for every
+    # script block and is very noisy. Script block logging (4104) above
+    # already records the code that runs.
     New-ItemProperty `
         -Path $scriptBlockPath `
         -Name "EnableScriptBlockInvocationLogging" `
         -PropertyType DWord `
-        -Value 1 `
+        -Value 0 `
         -Force | Out-Null
 
     New-ItemProperty `
