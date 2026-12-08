@@ -19,6 +19,9 @@
            - Enables Remote Desktop and adds -RemoteDesktopUsers to the
              local Remote Desktop Users group.
          Domain users can already sign in at the console by default.
+           - Adds C:\Users\Administrator\Downloads and C:\Lab to the
+             Defender path exclusions, so lab tools placed there are not
+             blocked.
       6. Restarts the computer.
 
     The logging settings come from the "BlueLab Workstation Logging" GPO
@@ -58,6 +61,14 @@
 .PARAMETER SkipRemoteDesktop
     Do not enable Remote Desktop.
 
+.PARAMETER DefenderExclusions
+    Folders added to the Microsoft Defender path exclusion list, so lab
+    tools placed there are not blocked.
+    Default: C:\Users\Administrator\Downloads and C:\Lab.
+
+.PARAMETER SkipDefenderExclusions
+    Do not add any Defender path exclusions.
+
 .PARAMETER SkipRestart
     Do not restart automatically after the join.
 
@@ -95,6 +106,10 @@ param(
     [string[]]$RemoteDesktopUsers = @('GG-Employees'),
 
     [switch]$SkipRemoteDesktop,
+
+    [string[]]$DefenderExclusions = @('C:\Users\Administrator\Downloads', 'C:\Lab'),
+
+    [switch]$SkipDefenderExclusions,
 
     [switch]$SkipRestart
 )
@@ -229,12 +244,39 @@ function Enable-LabRemoteDesktop {
     Write-Log 'Remote Desktop enabled (with Network Level Authentication).'
 }
 
+function Add-LabDefenderExclusions {
+    # Lets lab tooling (offensive tools, test binaries) run from these
+    # folders without Defender quarantining it. This weakens the client on
+    # purpose; only for an isolated lab.
+    if (-not (Get-Command -Name Add-MpPreference -ErrorAction SilentlyContinue)) {
+        Write-Log 'Microsoft Defender cmdlets not found. Path exclusions skipped.' 'WARN'
+        return $true
+    }
+
+    $ok = $true
+    foreach ($path in $DefenderExclusions) {
+        try {
+            Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+            Write-Log "Added Defender path exclusion: $path"
+        }
+        catch {
+            Write-Log "Could not add Defender exclusion '$path': $($_.Exception.Message)" 'WARN'
+            $ok = $false
+        }
+    }
+    return $ok
+}
+
 function Invoke-UserSetup {
     $ok = Add-DomainMemberToLocalGroup -GroupSid $AdministratorsSid -Members $LocalAdmins
 
     if (-not $SkipRemoteDesktop) {
         Enable-LabRemoteDesktop
         $ok = (Add-DomainMemberToLocalGroup -GroupSid $RemoteDesktopUsersSid -Members $RemoteDesktopUsers) -and $ok
+    }
+
+    if (-not $SkipDefenderExclusions) {
+        $ok = (Add-LabDefenderExclusions) -and $ok
     }
     return $ok
 }
