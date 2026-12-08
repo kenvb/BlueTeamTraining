@@ -23,7 +23,8 @@ security logs to Splunk.
 - Windows Server 2025 VM (English) for the DC
 - Windows 11 Pro, Enterprise or Education VM for the client
 - A Splunk instance with receiving enabled on port 9997
-  (*Settings > Forwarding and receiving*)
+  (*Settings > Forwarding and receiving*). See [SPLUNK-SETUP.md](SPLUNK-SETUP.md)
+  to install one as a Proxmox container.
 
 ## Setup
 
@@ -67,14 +68,14 @@ Install these add-ons on the Splunk instance:
 *Splunk Add-on for Microsoft Windows*, *Splunk Add-on for Sysmon* and
 *Splunk Add-on for Microsoft DNS*. Then check that data arrives:
 
-```
+```text
 index=main | stats count by host, source
 ```
 
 ## Accounts
 
 | Account | Password |
-|---|---|
+| --- | --- |
 | `LAB\labadmin` (Domain Admin) | `BlueTeam-Lab-2026!` |
 | Lab users | see `users.csv` |
 | DSRM | `DSRM-Lab-2026!` |
@@ -82,7 +83,7 @@ index=main | stats count by host, source
 ## Scripts
 
 | Script | Runs on | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `Deploy-server.ps1` | DC | Domain, users, logging, Sysmon, lockout policy |
 | `New-WorkstationLoggingGpo.ps1` | DC | Logging GPO for `Lab\Workstations` |
 | `Join-LabClient.ps1` | Client | Domain join, local admin, Remote Desktop |
