@@ -22,6 +22,8 @@
            - Adds C:\Users\Administrator\Downloads and C:\Lab to the
              Defender path exclusions, so lab tools placed there are not
              blocked.
+           - Disables Windows Update, to keep the lab at a fixed patch
+             level.
       6. Restarts the computer.
 
     The logging settings come from the "BlueLab Workstation Logging" GPO
@@ -69,6 +71,10 @@
 .PARAMETER SkipDefenderExclusions
     Do not add any Defender path exclusions.
 
+.PARAMETER SkipDisableWindowsUpdate
+    Do not disable Windows Update (by default it is disabled, to keep the
+    lab at a fixed patch level).
+
 .PARAMETER SkipRestart
     Do not restart automatically after the join.
 
@@ -110,6 +116,8 @@ param(
     [string[]]$DefenderExclusions = @('C:\Users\Administrator\Downloads', 'C:\Lab'),
 
     [switch]$SkipDefenderExclusions,
+
+    [switch]$SkipDisableWindowsUpdate,
 
     [switch]$SkipRestart
 )
@@ -267,6 +275,37 @@ function Add-LabDefenderExclusions {
     return $ok
 }
 
+function Disable-LabWindowsUpdate {
+    # Keeps the lab at a fixed patch level. Sets the "Configure Automatic
+    # Updates = Disabled" policy and disables the Windows Update service.
+    # Reverse with: remove the WindowsUpdate\AU key and set wuauserv back
+    # to Manual.
+    $ok = $true
+
+    try {
+        $auKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+        if (-not (Test-Path $auKey)) { New-Item -Path $auKey -Force | Out-Null }
+        New-ItemProperty -Path $auKey -Name 'NoAutoUpdate' -PropertyType DWord -Value 1 -Force | Out-Null
+        Write-Log 'Automatic updates disabled by policy (NoAutoUpdate=1).'
+    }
+    catch {
+        Write-Log "Could not set the Windows Update policy: $($_.Exception.Message)" 'WARN'
+        $ok = $false
+    }
+
+    try {
+        Stop-Service -Name 'wuauserv' -Force -ErrorAction SilentlyContinue
+        Set-Service -Name 'wuauserv' -StartupType Disabled -ErrorAction Stop
+        Write-Log 'Windows Update service (wuauserv) stopped and disabled.'
+    }
+    catch {
+        Write-Log "Could not disable the Windows Update service: $($_.Exception.Message)" 'WARN'
+        $ok = $false
+    }
+
+    return $ok
+}
+
 function Invoke-UserSetup {
     $ok = Add-DomainMemberToLocalGroup -GroupSid $AdministratorsSid -Members $LocalAdmins
 
@@ -277,6 +316,10 @@ function Invoke-UserSetup {
 
     if (-not $SkipDefenderExclusions) {
         $ok = (Add-LabDefenderExclusions) -and $ok
+    }
+
+    if (-not $SkipDisableWindowsUpdate) {
+        $ok = (Disable-LabWindowsUpdate) -and $ok
     }
     return $ok
 }
