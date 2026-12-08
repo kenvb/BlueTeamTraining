@@ -93,5 +93,8 @@ index=main | stats count by host, source
 All scripts can be run again safely and have full help:
 `Get-Help .\<script>.ps1 -Full`.
 
+For remote access from home to Proxmox and Splunk, see
+[TAILSCALE-SETUP.md](TAILSCALE-SETUP.md).
+
 **Tip:** snapshot both VMs once setup is done, so you can reset after each
 exercise.
