@@ -483,28 +483,33 @@ function Set-LabNetworkConfiguration {
         -Dhcp Disabled `
         -ErrorAction Stop
 
-    Get-NetIPAddress `
-        -InterfaceAlias $alias `
-        -AddressFamily IPv4 `
-        -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.IPAddress -ne "127.0.0.1" -and
-            $_.PrefixOrigin -ne "WellKnown"
-        } |
-        Remove-NetIPAddress `
-            -Confirm:$false `
-            -ErrorAction SilentlyContinue
+    # Clear old addresses and default routes from BOTH policy stores.
+    # Get-NetIPAddress/Get-NetRoute only show the ActiveStore by default;
+    # a leftover PersistentStore entry (manual static IP set earlier, or a
+    # previous run) makes New-NetIPAddress fail with "Instance
+    # DefaultGateway already exists" or "The object already exists".
+    foreach ($store in @("ActiveStore", "PersistentStore")) {
+        Get-NetIPAddress `
+            -InterfaceAlias $alias `
+            -AddressFamily IPv4 `
+            -PolicyStore $store `
+            -ErrorAction SilentlyContinue |
+            Remove-NetIPAddress `
+                -Confirm:$false `
+                -ErrorAction SilentlyContinue
 
-    Get-NetRoute `
-        -InterfaceAlias $alias `
-        -AddressFamily IPv4 `
-        -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.DestinationPrefix -eq "0.0.0.0/0"
-        } |
-        Remove-NetRoute `
-            -Confirm:$false `
-            -ErrorAction SilentlyContinue
+        Get-NetRoute `
+            -InterfaceAlias $alias `
+            -AddressFamily IPv4 `
+            -PolicyStore $store `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.DestinationPrefix -eq "0.0.0.0/0"
+            } |
+            Remove-NetRoute `
+                -Confirm:$false `
+                -ErrorAction SilentlyContinue
+    }
 
     $ipParameters = @{
         InterfaceAlias = $alias

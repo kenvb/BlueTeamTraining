@@ -19,9 +19,11 @@
            - Enables Remote Desktop and adds -RemoteDesktopUsers to the
              local Remote Desktop Users group.
          Domain users can already sign in at the console by default.
-           - Adds C:\Users\Administrator\Downloads and C:\Lab to the
-             Defender path exclusions, so lab tools placed there are not
-             blocked.
+           - Adds C:\Users, C:\Windows\Temp and C:\Lab to the Defender
+             path exclusions, so lab tools placed there are not blocked.
+           - Enables the "Windows Management Instrumentation (WMI)" and
+             "File and Printer Sharing" firewall rules for the Domain,
+             Private and Public profiles.
            - Disables Windows Update, to keep the lab at a fixed patch
              level.
       6. Restarts the computer.
@@ -66,10 +68,13 @@
 .PARAMETER DefenderExclusions
     Folders added to the Microsoft Defender path exclusion list, so lab
     tools placed there are not blocked.
-    Default: C:\Users\Administrator\Downloads and C:\Lab.
+    Default: C:\Users, C:\Windows\Temp and C:\Lab.
 
 .PARAMETER SkipDefenderExclusions
     Do not add any Defender path exclusions.
+
+.PARAMETER SkipFirewallRules
+    Do not enable the WMI and File and Printer Sharing firewall rules.
 
 .PARAMETER SkipDisableWindowsUpdate
     Do not disable Windows Update (by default it is disabled, to keep the
@@ -113,9 +118,11 @@ param(
 
     [switch]$SkipRemoteDesktop,
 
-    [string[]]$DefenderExclusions = @('C:\Users\Administrator\Downloads', 'C:\Lab'),
+    [string[]]$DefenderExclusions = @('C:\Users', 'C:\Windows\Temp', 'C:\Lab'),
 
     [switch]$SkipDefenderExclusions,
+
+    [switch]$SkipFirewallRules,
 
     [switch]$SkipDisableWindowsUpdate,
 
@@ -275,6 +282,42 @@ function Add-LabDefenderExclusions {
     return $ok
 }
 
+function Enable-LabFirewallRules {
+    # WMI and File and Printer Sharing, for remote management and SMB from
+    # the DC. Groups are looked up by resource name so this works in any
+    # Windows language. Each group has separate rules per profile; all of
+    # them are enabled, so the rules apply on Domain, Private and Public.
+    $groups = [ordered]@{
+        'Windows Management Instrumentation (WMI)' = '@FirewallAPI.dll,-34251'
+        'File and Printer Sharing'                 = '@FirewallAPI.dll,-28502'
+    }
+
+    $ok = $true
+    foreach ($name in $groups.Keys) {
+        try {
+            $rules = @(Get-NetFirewallRule -Group $groups[$name] -ErrorAction SilentlyContinue)
+            if ($rules.Count -eq 0) {
+                $rules = @(Get-NetFirewallRule -DisplayGroup $name -ErrorAction Stop)
+            }
+            $rules | Enable-NetFirewallRule -ErrorAction Stop
+
+            $profiles = @($rules | ForEach-Object { $_.Profile.ToString() -split ',\s*' } | Sort-Object -Unique)
+            if ($profiles -notcontains 'Any') {
+                $missing = @('Domain', 'Private', 'Public') | Where-Object { $profiles -notcontains $_ }
+                if ($missing) {
+                    Write-Log "Firewall group '$name' has no rules for profile(s): $($missing -join ', ')." 'WARN'
+                }
+            }
+            Write-Log "Enabled $($rules.Count) firewall rule(s) in '$name'."
+        }
+        catch {
+            Write-Log "Could not enable firewall group '$name': $($_.Exception.Message)" 'WARN'
+            $ok = $false
+        }
+    }
+    return $ok
+}
+
 function Disable-LabWindowsUpdate {
     # Keeps the lab at a fixed patch level. Sets the "Configure Automatic
     # Updates = Disabled" policy and disables the Windows Update service.
@@ -316,6 +359,10 @@ function Invoke-UserSetup {
 
     if (-not $SkipDefenderExclusions) {
         $ok = (Add-LabDefenderExclusions) -and $ok
+    }
+
+    if (-not $SkipFirewallRules) {
+        $ok = (Enable-LabFirewallRules) -and $ok
     }
 
     if (-not $SkipDisableWindowsUpdate) {
