@@ -21,9 +21,10 @@
          Domain users can already sign in at the console by default.
            - Adds C:\Users, C:\Windows\Temp and C:\Lab to the Defender
              path exclusions, so lab tools placed there are not blocked.
-           - Enables the "Windows Management Instrumentation (WMI)" and
-             "File and Printer Sharing" firewall rules for the Domain,
-             Private and Public profiles.
+           - Enables the "Windows Management Instrumentation (WMI)",
+             "File and Printer Sharing" and "Network Discovery" firewall
+             rules for the Domain, Private and Public profiles, and starts
+             the services Network Discovery needs.
            - Disables Windows Update, to keep the lab at a fixed patch
              level.
       6. Restarts the computer.
@@ -74,7 +75,8 @@
     Do not add any Defender path exclusions.
 
 .PARAMETER SkipFirewallRules
-    Do not enable the WMI and File and Printer Sharing firewall rules.
+    Do not enable the WMI, File and Printer Sharing and Network Discovery
+    firewall rules.
 
 .PARAMETER SkipDisableWindowsUpdate
     Do not disable Windows Update (by default it is disabled, to keep the
@@ -283,13 +285,14 @@ function Add-LabDefenderExclusions {
 }
 
 function Enable-LabFirewallRules {
-    # WMI and File and Printer Sharing, for remote management and SMB from
-    # the DC. Groups are looked up by resource name so this works in any
+    # WMI, File and Printer Sharing and Network Discovery, for remote
+    # management, SMB and browsing the network. Groups are looked up by resource name so this works in any
     # Windows language. Each group has separate rules per profile; all of
     # them are enabled, so the rules apply on Domain, Private and Public.
     $groups = [ordered]@{
         'Windows Management Instrumentation (WMI)' = '@FirewallAPI.dll,-34251'
         'File and Printer Sharing'                 = '@FirewallAPI.dll,-28502'
+        'Network Discovery'                        = '@FirewallAPI.dll,-32752'
     }
 
     $ok = $true
@@ -315,6 +318,24 @@ function Enable-LabFirewallRules {
             $ok = $false
         }
     }
+
+    # Network Discovery also needs these services; without them the firewall
+    # rules are open but the computer does not show up on the network.
+    foreach ($svc in 'FDResPub', 'fdPHost', 'SSDPSRV', 'upnphost', 'Dnscache') {
+        try {
+            if (-not (Get-Service -Name $svc -ErrorAction SilentlyContinue)) { continue }
+            if ($svc -ne 'Dnscache') {
+                Set-Service -Name $svc -StartupType Automatic -ErrorAction Stop
+            }
+            Start-Service -Name $svc -ErrorAction Stop
+        }
+        catch {
+            Write-Log "Could not start service '$svc' for Network Discovery: $($_.Exception.Message)" 'WARN'
+            $ok = $false
+        }
+    }
+    Write-Log 'Network Discovery services set to Automatic and started.'
+
     return $ok
 }
 
