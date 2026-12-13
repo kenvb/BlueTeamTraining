@@ -27,6 +27,9 @@
              the services Network Discovery needs.
            - Disables Windows Update, to keep the lab at a fixed patch
              level.
+           - Turns the display off only after -IdleMinutes (default 30)
+             and never sleeps, so an idle session does not drop to the
+             lock screen during a lab.
       6. Restarts the computer.
 
     The logging settings come from the "BlueLab Workstation Logging" GPO
@@ -82,6 +85,13 @@
     Do not disable Windows Update (by default it is disabled, to keep the
     lab at a fixed patch level).
 
+.PARAMETER IdleMinutes
+    Minutes of inactivity before the display turns off (and the session
+    can lock). Sleep is disabled. Default: 30.
+
+.PARAMETER SkipIdleSettings
+    Do not change the display and sleep timeouts.
+
 .PARAMETER SkipRestart
     Do not restart automatically after the join.
 
@@ -127,6 +137,11 @@ param(
     [switch]$SkipFirewallRules,
 
     [switch]$SkipDisableWindowsUpdate,
+
+    [ValidateRange(1, 1440)]
+    [int]$IdleMinutes = 30,
+
+    [switch]$SkipIdleSettings,
 
     [switch]$SkipRestart
 )
@@ -370,6 +385,47 @@ function Disable-LabWindowsUpdate {
     return $ok
 }
 
+function Set-LabIdleSettings {
+    # The session locks when the display turns off or the PC sleeps and
+    # wakes again. Push the display timeout to -IdleMinutes and disable
+    # sleep and hibernation (on AC and battery) in the active power plan,
+    # which applies to every user on this computer.
+    $ok = $true
+    $settings = @(
+        @('/change', 'monitor-timeout-ac', $IdleMinutes),
+        @('/change', 'monitor-timeout-dc', $IdleMinutes),
+        @('/change', 'standby-timeout-ac', 0),
+        @('/change', 'standby-timeout-dc', 0),
+        @('/change', 'hibernate-timeout-ac', 0),
+        @('/change', 'hibernate-timeout-dc', 0)
+    )
+    foreach ($setting in $settings) {
+        & powercfg.exe @setting | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log "powercfg $($setting -join ' ') failed (exit $LASTEXITCODE)." 'WARN'
+            $ok = $false
+        }
+    }
+
+    # No machine inactivity lock (the "Interactive logon: Machine
+    # inactivity limit" policy) shorter than -IdleMinutes.
+    try {
+        $sysKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+        $current = (Get-ItemProperty -Path $sysKey -Name 'InactivityTimeoutSecs' -ErrorAction SilentlyContinue).InactivityTimeoutSecs
+        if ($current -and $current -lt ($IdleMinutes * 60)) {
+            Set-ItemProperty -Path $sysKey -Name 'InactivityTimeoutSecs' -Value ($IdleMinutes * 60) -Type DWord
+            Write-Log "Machine inactivity limit raised from $current to $($IdleMinutes * 60) seconds."
+        }
+    }
+    catch {
+        Write-Log "Could not check the machine inactivity limit: $($_.Exception.Message)" 'WARN'
+        $ok = $false
+    }
+
+    if ($ok) { Write-Log "Display turns off after $IdleMinutes minutes; sleep and hibernation disabled." }
+    return $ok
+}
+
 function Invoke-UserSetup {
     $ok = Add-DomainMemberToLocalGroup -GroupSid $AdministratorsSid -Members $LocalAdmins
 
@@ -388,6 +444,10 @@ function Invoke-UserSetup {
 
     if (-not $SkipDisableWindowsUpdate) {
         $ok = (Disable-LabWindowsUpdate) -and $ok
+    }
+
+    if (-not $SkipIdleSettings) {
+        $ok = (Set-LabIdleSettings) -and $ok
     }
     return $ok
 }
