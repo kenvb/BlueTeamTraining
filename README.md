@@ -62,6 +62,9 @@ restart, run:
 .\Install-SplunkForwarder.ps1 -SplunkServer <splunk-ip>
 ```
 
+Optional: to add Sysmon on the client, put `sysmonconfig.xml` next to the
+script and run `.\Install-SysmonClient.ps1`.
+
 ### 3. Splunk
 
 Install these add-ons on the Splunk instance:
@@ -88,6 +91,7 @@ index=main | stats count by host, source
 | `New-WorkstationLoggingGpo.ps1` | DC | Logging GPO for `Lab\Workstations` |
 | `Join-LabClient.ps1` | Client | Domain join, local admin, Remote Desktop |
 | `Install-SplunkForwarder.ps1` | DC, client | Install and configure the Splunk forwarder |
+| `Install-SysmonClient.ps1` | Client | Optional: install Sysmon and forward its log |
 | `update-sysmonconfig.ps1` | DC | Apply a newer Sysmon configuration |
 
 All scripts can be run again safely and have full help:
