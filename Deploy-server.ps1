@@ -26,7 +26,10 @@
       - Configures useful Windows audit policies.
       - Enables command-line logging in Security Event ID 4688.
       - Enables PowerShell logging and transcription.
-      - Configures Microsoft Defender settings.
+      - Configures Microsoft Defender settings and path exclusions
+        (C:\Users, C:\Windows\Temp, C:\Lab).
+      - Enables Network Discovery, WMI and File and Printer Sharing
+        firewall rules on all profiles.
       - Enables the built-in Windows Server 2025 Sysmon feature.
       - Applies an optional Sysmon XML configuration.
 
@@ -152,6 +155,10 @@ $ResumeTaskName = "Resume-BlueTeamAD-Bootstrap"
 $LockoutThreshold = 5
 $LockoutMinutes = 15
 $DefaultDomainPolicyGuid = "{31B2F340-016D-11D2-945F-00C04FB984F9}"
+
+# Same Defender exclusions as Join-LabClient.ps1, so lab tools can run from
+# these folders. Weakens the DC on purpose; isolated lab only.
+$DefenderExclusionPaths = @("C:\Users", "C:\Windows\Temp", "C:\Lab")
 
 # ---------------------------------------------------------------------------
 # General helper functions
@@ -1317,6 +1324,15 @@ function New-LabDirectoryStructure {
             Description    = "Web application service account"
             SPN            = "HTTP/web01.${DomainName}"
         }
+        # RC4-only (msDS-SupportedEncryptionTypes = 4): service tickets
+        # for this SPN are RC4 encrypted (etype 23 in event 4769).
+        @{
+            SamAccountName = "svc_legacy"
+            DisplayName    = "Legacy Application Service"
+            Description    = "Legacy application service account"
+            SPN            = "HTTP/legacy01.${DomainName}"
+            EncTypes       = 4
+        }
     )
 
     foreach ($account in $serviceAccounts) {
@@ -1348,6 +1364,28 @@ function New-LabDirectoryStructure {
                 Write-LabLog (
                     "Assigned SPN '{0}' to '{1}'." -f
                     $account.SPN,
+                    $account.SamAccountName
+                )
+            }
+        }
+
+        if ($account.ContainsKey("EncTypes")) {
+            $serviceUser = Get-ADUser `
+                -Identity $account.SamAccountName `
+                -Properties "msDS-SupportedEncryptionTypes" `
+                -ErrorAction Stop
+
+            if ($serviceUser."msDS-SupportedEncryptionTypes" -ne $account.EncTypes) {
+                Set-ADUser `
+                    -Identity $serviceUser `
+                    -Replace @{
+                        "msDS-SupportedEncryptionTypes" = [int]$account.EncTypes
+                    } `
+                    -ErrorAction Stop
+
+                Write-LabLog (
+                    "Set msDS-SupportedEncryptionTypes = {0} on '{1}'." -f
+                    $account.EncTypes,
                     $account.SamAccountName
                 )
             }
@@ -1883,6 +1921,106 @@ function Enable-DefenderLogging {
     }
 }
 
+function Add-LabDefenderExclusions {
+    [CmdletBinding()]
+    param()
+
+    if (-not (Get-Command -Name Add-MpPreference -ErrorAction SilentlyContinue)) {
+        Write-LabLog `
+            -Message "Microsoft Defender cmdlets not found. Path exclusions skipped." `
+            -Level "WARN"
+        return
+    }
+
+    foreach ($path in $DefenderExclusionPaths) {
+        try {
+            Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+            Write-LabLog "Added Defender path exclusion: $path"
+        }
+        catch {
+            Write-LabLog `
+                -Message (
+                    "Could not add Defender exclusion '{0}': {1}" -f
+                    $path,
+                    $_.Exception.Message
+                ) `
+                -Level "WARN"
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Network Discovery, WMI and File and Printer Sharing
+# ---------------------------------------------------------------------------
+
+function Enable-LabFirewallRules {
+    [CmdletBinding()]
+    param()
+
+    # Same rule groups as Join-LabClient.ps1, looked up by resource name so
+    # this works in any Windows language. Each group has separate rules per
+    # profile; all are enabled, so Domain, Private and Public are covered.
+    $groups = [ordered]@{
+        "Windows Management Instrumentation (WMI)" = "@FirewallAPI.dll,-34251"
+        "File and Printer Sharing"                 = "@FirewallAPI.dll,-28502"
+        "Network Discovery"                        = "@FirewallAPI.dll,-32752"
+    }
+
+    foreach ($name in $groups.Keys) {
+        try {
+            $rules = @(
+                Get-NetFirewallRule `
+                    -Group $groups[$name] `
+                    -ErrorAction SilentlyContinue
+            )
+
+            if ($rules.Count -eq 0) {
+                $rules = @(
+                    Get-NetFirewallRule `
+                        -DisplayGroup $name `
+                        -ErrorAction Stop
+                )
+            }
+
+            $rules | Enable-NetFirewallRule -ErrorAction Stop
+            Write-LabLog "Enabled $($rules.Count) firewall rule(s) in '$name'."
+        }
+        catch {
+            Write-LabLog `
+                -Message (
+                    "Could not enable firewall group '{0}': {1}" -f
+                    $name,
+                    $_.Exception.Message
+                ) `
+                -Level "WARN"
+        }
+    }
+
+    # Network Discovery also needs these services; without them the rules
+    # are open but the server does not show up on the network.
+    foreach ($svc in @("FDResPub", "fdPHost", "SSDPSRV", "upnphost")) {
+        if (-not (Get-Service -Name $svc -ErrorAction SilentlyContinue)) {
+            continue
+        }
+
+        try {
+            Set-Service -Name $svc -StartupType Automatic -ErrorAction Stop
+            Start-Service -Name $svc -ErrorAction Stop
+        }
+        catch {
+            Write-LabLog `
+                -Message (
+                    "Could not start service '{0}' for Network Discovery: {1}" -f
+                    $svc,
+                    $_.Exception.Message
+                ) `
+                -Level "WARN"
+        }
+    }
+
+    Write-LabLog "Network Discovery services set to Automatic and started."
+}
+
 # ---------------------------------------------------------------------------
 # Built-in Windows Server 2025 Sysmon
 # ---------------------------------------------------------------------------
@@ -2274,6 +2412,8 @@ function Invoke-StageTwo {
     Enable-AdvancedAuditPolicy
     Enable-PowerShellLogging
     Enable-DefenderLogging
+    Add-LabDefenderExclusions
+    Enable-LabFirewallRules
 
     # Sysmon is optional: a failure here must not leave the resume task
     # and the state file (with the DSRM password) behind.
