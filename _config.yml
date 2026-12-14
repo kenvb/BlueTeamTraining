@@ -1,0 +1,74 @@
+# GitHub Pages site for the lab guides (README.md, SPLUNK-SETUP.md,
+# TAILSCALE-SETUP.md). Built by GitHub's own Jekyll; the .md files need no
+# front matter: titles come from their first heading and README.md becomes
+# the home page.
+
+title: BlueTeamTraining
+description: Blue-team Active Directory lab with Splunk, on Proxmox
+remote_theme: just-the-docs/just-the-docs@v0.12.0
+# The site lives at https://kenvb.github.io/BlueTeamTraining/
+url: https://kenvb.github.io
+baseurl: /BlueTeamTraining
+
+plugins:
+  - jekyll-remote-theme
+  - jekyll-relative-links      # README links to SPLUNK-SETUP.md etc. keep working
+  - jekyll-optional-front-matter
+  - jekyll-readme-index
+  - jekyll-titles-from-headings
+
+# Publish the guides as HTML only, not also as raw .md copies.
+optional_front_matter:
+  remove_originals: true
+readme_index:
+  remove_originals: true
+
+relative_links:
+  enabled: true
+  collections: false
+
+# The Tailscale diagram is a ```mermaid code block.
+mermaid:
+  version: "10.9.1"
+
+search_enabled: true
+heading_anchors: true
+color_scheme: light
+
+aux_links:
+  "View on GitHub": https://github.com/kenvb/BlueTeamTraining
+
+gh_edit_link: true
+gh_edit_link_text: "Edit this page on GitHub"
+gh_edit_repository: https://github.com/kenvb/BlueTeamTraining
+gh_edit_branch: main
+gh_edit_view_mode: tree
+
+# Sidebar order and titles, set here so the guides stay untouched.
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default
+  - scope:
+      path: README.md
+    values:
+      title: Lab setup
+      nav_order: 1
+  - scope:
+      path: SPLUNK-SETUP.md
+    values:
+      title: Splunk setup
+      nav_order: 2
+  - scope:
+      path: TAILSCALE-SETUP.md
+    values:
+      title: Remote access (Tailscale)
+      nav_order: 3
+
+# Only the guides become pages; scripts and data stay in the repo only.
+exclude:
+  - "*.ps1"
+  - "*.csv"
+  - "*.xml"
+  - LICENSE

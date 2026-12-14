@@ -7,14 +7,14 @@ Splunk web interface from your own laptop or home computer.
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     pc["💻 Personal computer"]
     internet(("🌐 Internet"))
 
     subgraph campus["🏫 Campus network"]
-        fwCampus{{"🧱 Campus firewall"}}
+        fwCampus[["🧱 Campus firewall"]]
         lan["🔀 Campus LAN"]
-        fwStudent{{"🧱 Student network firewall"}}
+        fwStudent[["🧱 Student network firewall"]]
 
         subgraph student["🧪 Student network"]
             subgraph lab["Your Proxmox environment"]
