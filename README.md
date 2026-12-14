@@ -51,6 +51,9 @@ flowchart TB
   to install one as a Proxmox container.
 - Internet access for the DC and the victim, to download the Splunk forwarder
   and Sysmon
+- An IP address for each client on the lab network: either set a fixed
+  address yourself, or use a DHCP server on that network (the scripts don't
+  provide one). With DHCP, keep the DC and Splunk addresses outside its range.
 
 ## Network plan
 
