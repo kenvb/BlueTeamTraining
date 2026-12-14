@@ -6,18 +6,18 @@ attacker. The DC and the victim send their security logs to Splunk.
 
 ```mermaid
 flowchart TB
-    subgraph lab["🧪 Lab network (example: 10.10.10.0/24)"]
+    subgraph lab["🧪 Lab network"]
         atk["🕵️ WS02 · attacker<br/>10.10.10.22<br/>not monitored"]
-        vic["💻 WS01 · victim<br/>10.10.10.21<br/>Security log · Sysmon · PowerShell log"]
-        dc["🏢 DC01 · domain controller + DNS<br/>10.10.10.10<br/>Security log · Sysmon · DNS queries"]
-        splunk["📊 Splunk<br/>10.10.10.201<br/>web :8000 · receiving :9997"]
+        vic["💻 WS01 · victim<br/>10.10.10.21<br/>Security · Sysmon<br/>PowerShell"]
+        dc["🏢 DC01 · DC + DNS<br/>10.10.10.10<br/>Security · Sysmon<br/>DNS queries"]
+        splunk["📊 Splunk<br/>10.10.10.201<br/>web :8000"]
     end
 
     atk -. "attacks" .-> vic
-    atk -. "attacks" .-> dc
     vic -- "domain member" --- dc
-    vic == "Universal Forwarder" ==> splunk
-    dc == "Universal Forwarder" ==> splunk
+    dc == "forwarder :9997" ==> splunk
+    vic == "forwarder :9997" ==> splunk
+    atk -. "attacks" .-> dc
 
     classDef attacker fill:#fdecea,stroke:#c0392b,color:#000
     classDef monitored fill:#e8f5e9,stroke:#2e7d32,color:#000
