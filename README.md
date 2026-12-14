@@ -4,6 +4,29 @@ Scripts to build a small, blue-team oriented Active Directory lab: a Windows
 Server 2025 domain controller and two Windows 11 clients, a victim and an
 attacker. The DC and the victim send their security logs to Splunk.
 
+```mermaid
+flowchart TB
+    subgraph lab["🧪 Lab network (example: 10.10.10.0/24)"]
+        atk["🕵️ WS02 · attacker<br/>10.10.10.22<br/>not monitored"]
+        vic["💻 WS01 · victim<br/>10.10.10.21<br/>Security log · Sysmon · PowerShell log"]
+        dc["🏢 DC01 · domain controller + DNS<br/>10.10.10.10<br/>Security log · Sysmon · DNS queries"]
+        splunk["📊 Splunk<br/>10.10.10.201<br/>web :8000 · receiving :9997"]
+    end
+
+    atk -. "attacks" .-> vic
+    atk -. "attacks" .-> dc
+    vic -- "domain member" --- dc
+    vic == "Universal Forwarder" ==> splunk
+    dc == "Universal Forwarder" ==> splunk
+
+    classDef attacker fill:#fdecea,stroke:#c0392b,color:#000
+    classDef monitored fill:#e8f5e9,stroke:#2e7d32,color:#000
+    classDef siem fill:#e3f2fd,stroke:#1f6feb,color:#000
+    class atk attacker
+    class vic,dc monitored
+    class splunk siem
+```
+
 > **Isolated lab only.** The scripts use known passwords (some deliberately
 > weak) and `users.csv` stores them in plain text.
 
@@ -13,11 +36,11 @@ attacker. The DC and the victim send their security logs to Splunk.
   and a `labadmin` domain admin
 - Audit policy, command-line logging (4688) and PowerShell logging on the DC
   and, through a GPO, on the workstations
-- Sysmon and DNS query logging on the DC
+- DNS query logging on the DC
 - Account lockout after 5 bad passwords, plus a few weak passwords for
   password-spraying exercises
-- Splunk Universal Forwarder and Sysmon on the DC and the victim client; the
-  attacker client is domain-joined but not monitored
+- Splunk Universal Forwarder and Sysmon on the DC and the victim; the attacker
+  is domain-joined but not monitored
 
 ## Requirements
 
@@ -26,45 +49,71 @@ attacker. The DC and the victim send their security logs to Splunk.
 - A Splunk instance with receiving enabled on port 9997
   (*Settings > Forwarding and receiving*). See [SPLUNK-SETUP.md](SPLUNK-SETUP.md)
   to install one as a Proxmox container.
+- Internet access for the DC and the victim, to download the Splunk forwarder
+  and Sysmon
+
+## Network plan
+
+All machines share one lab network. The commands below use this example plan;
+**you can choose your own addresses**, just use them consistently in every
+command.
+
+| Machine | Example IP | Set by |
+| --- | --- | --- |
+| Gateway | `10.10.10.1` | your router / Proxmox network |
+| DC01 (domain controller, DNS) | `10.10.10.10` | `Deploy-server.ps1 -ConfigureNetwork` |
+| WS01 (victim) | `10.10.10.21` | you, in Windows network settings (or DHCP) |
+| WS02 (attacker) | `10.10.10.22` | you, in Windows network settings (or DHCP) |
+| Splunk | `10.10.10.201` | the Splunk container ([SPLUNK-SETUP.md](SPLUNK-SETUP.md)) |
+
+The clients need their own address before you join them. `Join-LabClient.ps1`
+does not change it; it only points the client's DNS to the DC.
 
 ## Setup
 
-Run all scripts from an elevated PowerShell. If the files were downloaded,
-first run `Get-ChildItem *.ps1 | Unblock-File` and
+Run all scripts from an elevated PowerShell. Get the files with the
+**Download ZIP** button (or from GitHub) and extract them to `C:\Lab` on each
+machine. Then run `Get-ChildItem C:\Lab\*.ps1 | Unblock-File` and
 `Set-ExecutionPolicy Bypass -Scope Process`.
 
 ### 1. Domain controller
 
-Copy `Deploy-server.ps1`, `users.csv` and `sysmonconfig.xml` to `C:\Lab`, then:
-
 ```powershell
-C:\Lab\Deploy-server.ps1 -ConfigureNetwork -IPAddress 192.168.100.10 -DefaultGateway 192.168.100.1
+C:\Lab\Deploy-server.ps1 -ConfigureNetwork -IPAddress 10.10.10.10 -PrefixLength 24 -DefaultGateway 10.10.10.1
 ```
 
-The server renames itself, becomes a DC and restarts twice. Setup continues
-automatically after each restart. When `C:\Lab\Bootstrap-BlueTeamAD.log` ends
-with *Blue-team AD bootstrap completed*, run:
+Don't forget `-ConfigureNetwork`: without it the server keeps its current
+(DHCP) address and becomes a DC on that address.
+
+The server renames itself to DC01, becomes a DC and restarts (up to twice).
+Setup continues automatically after each restart. When
+`C:\Lab\Bootstrap-BlueTeamAD.log` ends with *Blue-team AD bootstrap completed*,
+run:
 
 ```powershell
+cd C:\Lab
 .\New-WorkstationLoggingGpo.ps1                              # logging GPO for workstations
-.\Install-SplunkForwarder.ps1 -SplunkServer <splunk-ip>      # forward DC logs
+.\Install-SplunkForwarder.ps1 -SplunkServer 10.10.10.201     # forward DC logs
 ```
 
 ### 2. Windows 11 clients
 
-Join both clients with the same script. Sign in with `LAB\labadmin` when
+Give each client its own IP address first (see [Network plan](#network-plan)).
+Then join both with the same script. `-DcIpAddress` is the address of the
+**DC**, so it is the same on both clients. Sign in with `LAB\labadmin` when
 prompted; each client restarts afterwards.
 
 ```powershell
-.\Join-LabClient.ps1 -ComputerName WS01 -DcIpAddress 192.168.100.10   # victim
-.\Join-LabClient.ps1 -ComputerName WS02 -DcIpAddress 192.168.100.10   # attacker
+cd C:\Lab
+.\Join-LabClient.ps1 -ComputerName WS01 -DcIpAddress 10.10.10.10   # on the victim
+.\Join-LabClient.ps1 -ComputerName WS02 -DcIpAddress 10.10.10.10   # on the attacker
 ```
 
-**Victim (WS01) only:** after the restart, put `sysmonconfig.xml` next to the
-scripts and run:
+**Victim (WS01) only:** after the restart, run:
 
 ```powershell
-.\Install-SplunkForwarder.ps1 -SplunkServer <splunk-ip>
+cd C:\Lab
+.\Install-SplunkForwarder.ps1 -SplunkServer 10.10.10.201
 .\Install-SysmonClient.ps1
 ```
 
@@ -87,6 +136,7 @@ index=main | stats count by host, source
 | Account | Password |
 | --- | --- |
 | `LAB\labadmin` (Domain Admin) | `BlueTeam-Lab-2026!` |
+| `LAB\tjacobs` (local admin on the clients) | see `users.csv` |
 | Lab users | see `users.csv` |
 | DSRM | `DSRM-Lab-2026!` |
 
@@ -107,5 +157,5 @@ All scripts can be run again safely and have full help:
 For remote access from home to Proxmox and Splunk, see
 [TAILSCALE-SETUP.md](TAILSCALE-SETUP.md).
 
-**Tip:** snapshot all three VMs once setup is done, so you can reset after each
-exercise.
+**Tip:** snapshot the three VMs and the Splunk container once setup is done, so
+you can reset after each exercise.
