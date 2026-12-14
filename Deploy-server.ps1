@@ -59,7 +59,7 @@
         -IPAddress "192.168.100.10" `
         -PrefixLength 24 `
         -DefaultGateway "192.168.100.1" `
-        -UpstreamDnsServer "1.1.1.1" `
+        -UpstreamDnsServer "8.8.8.8", "8.8.4.4" `
         -UserCsvPath "C:\Lab\users.csv" `
         -SysmonConfigPath "C:\Lab\sysmonconfig.xml"
 #>
@@ -104,9 +104,11 @@ param(
     [AllowEmptyString()]
     [string]$DefaultGateway = "192.168.100.1",
 
+    # DNS forwarders the DC uses for internet names (Google Public DNS).
     [Parameter()]
+    [AllowEmptyCollection()]
     [AllowEmptyString()]
-    [string]$UpstreamDnsServer = "1.1.1.1",
+    [string[]]$UpstreamDnsServer = @("8.8.8.8", "8.8.4.4"),
 
     [Parameter()]
     [AllowEmptyString()]
@@ -360,7 +362,7 @@ function Restore-BootstrapState {
     $script:IPAddress = [string]$state.IPAddress
     $script:PrefixLength = [int]$state.PrefixLength
     $script:DefaultGateway = [string]$state.DefaultGateway
-    $script:UpstreamDnsServer = [string]$state.UpstreamDnsServer
+    $script:UpstreamDnsServer = [string[]]@($state.UpstreamDnsServer)
     $script:InterfaceAlias = [string]$state.InterfaceAlias
 
     $script:UserCsvPath = [string]$state.UserCsvPath
@@ -548,42 +550,52 @@ function Set-DnsForwarder {
     [CmdletBinding()]
     param()
 
-    if ([string]::IsNullOrWhiteSpace($UpstreamDnsServer)) {
+    $servers = @(
+        $UpstreamDnsServer |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            ForEach-Object { $_.Trim() }
+    )
+
+    if ($servers.Count -eq 0) {
         Write-LabLog "No upstream DNS forwarder was requested."
         return
     }
 
-    $parsedAddress = $null
+    foreach ($server in $servers) {
+        $parsedAddress = $null
 
-    if (-not [System.Net.IPAddress]::TryParse(
-        $UpstreamDnsServer,
-        [ref]$parsedAddress
-    )) {
-        throw "Invalid upstream DNS server address: $UpstreamDnsServer"
+        if (-not [System.Net.IPAddress]::TryParse(
+            $server,
+            [ref]$parsedAddress
+        )) {
+            throw "Invalid upstream DNS server address: $server"
+        }
     }
 
-    $existingForwarders = @(
-        Get-DnsServerForwarder -ErrorAction SilentlyContinue
-    )
-
     $existingAddresses = @(
-        foreach ($forwarder in $existingForwarders) {
+        foreach ($forwarder in @(Get-DnsServerForwarder -ErrorAction SilentlyContinue)) {
             foreach ($address in $forwarder.IPAddress) {
                 $address.IPAddressToString
             }
         }
     )
 
-    if ($UpstreamDnsServer -notin $existingAddresses) {
-        Add-DnsServerForwarder `
-            -IPAddress $UpstreamDnsServer `
-            -ErrorAction Stop | Out-Null
+    # Replace the whole forwarder list, so old entries (an earlier
+    # forwarder, or the DHCP DNS server that promotion copies in) go away.
+    if (($existingAddresses -join ",") -eq ($servers -join ",")) {
+        Write-LabLog "DNS forwarders already set to $($servers -join ', ')."
+        return
+    }
 
-        Write-LabLog "Added DNS forwarder $UpstreamDnsServer."
-    }
-    else {
-        Write-LabLog "DNS forwarder $UpstreamDnsServer already exists."
-    }
+    Set-DnsServerForwarder `
+        -IPAddress $servers `
+        -ErrorAction Stop
+
+    Write-LabLog (
+        "DNS forwarders set to {0} (were: {1})." -f
+        ($servers -join ", "),
+        $(if ($existingAddresses.Count -gt 0) { $existingAddresses -join ", " } else { "none" })
+    )
 }
 
 function Enable-DnsQueryLogging {
