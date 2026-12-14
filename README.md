@@ -1,8 +1,8 @@
 # BlueTeamTraining
 
 Scripts to build a small, blue-team oriented Active Directory lab: a Windows
-Server 2025 domain controller and a Windows 11 client, both sending their
-security logs to Splunk.
+Server 2025 domain controller and two Windows 11 clients, a victim and an
+attacker. The DC and the victim send their security logs to Splunk.
 
 > **Isolated lab only.** The scripts use known passwords (some deliberately
 > weak) and `users.csv` stores them in plain text.
@@ -16,12 +16,13 @@ security logs to Splunk.
 - Sysmon and DNS query logging on the DC
 - Account lockout after 5 bad passwords, plus a few weak passwords for
   password-spraying exercises
-- Splunk Universal Forwarder on both machines
+- Splunk Universal Forwarder and Sysmon on the DC and the victim client; the
+  attacker client is domain-joined but not monitored
 
 ## Requirements
 
 - Windows Server 2025 VM (English) for the DC
-- Windows 11 Pro, Enterprise or Education VM for the client
+- Two Windows 11 Pro, Enterprise or Education VMs for the clients
 - A Splunk instance with receiving enabled on port 9997
   (*Settings > Forwarding and receiving*). See [SPLUNK-SETUP.md](SPLUNK-SETUP.md)
   to install one as a Proxmox container.
@@ -49,21 +50,27 @@ with *Blue-team AD bootstrap completed*, run:
 .\Install-SplunkForwarder.ps1 -SplunkServer <splunk-ip>      # forward DC logs
 ```
 
-### 2. Windows 11 client
+### 2. Windows 11 clients
+
+Join both clients with the same script. Sign in with `LAB\labadmin` when
+prompted; each client restarts afterwards.
 
 ```powershell
-.\Join-LabClient.ps1 -ComputerName WS01 -DcIpAddress 192.168.100.10
+.\Join-LabClient.ps1 -ComputerName WS01 -DcIpAddress 192.168.100.10   # victim
+.\Join-LabClient.ps1 -ComputerName WS02 -DcIpAddress 192.168.100.10   # attacker
 ```
 
-Sign in with `LAB\labadmin` when prompted. The client restarts. After the
-restart, run:
+**Victim (WS01) only:** after the restart, put `sysmonconfig.xml` next to the
+scripts and run:
 
 ```powershell
 .\Install-SplunkForwarder.ps1 -SplunkServer <splunk-ip>
+.\Install-SysmonClient.ps1
 ```
 
-Optional: to add Sysmon on the client, put `sysmonconfig.xml` next to the
-script and run `.\Install-SysmonClient.ps1`.
+**Attacker (WS02):** nothing more. It gets no forwarder and no Sysmon, so its
+activity only shows up in the logs of the DC and the victim. Put your tools in
+`C:\Lab`; it is excluded from Defender.
 
 ### 3. Splunk
 
@@ -89,9 +96,9 @@ index=main | stats count by host, source
 | --- | --- | --- |
 | `Deploy-server.ps1` | DC | Domain, users, logging, Sysmon, lockout policy |
 | `New-WorkstationLoggingGpo.ps1` | DC | Logging GPO for `Lab\Workstations` |
-| `Join-LabClient.ps1` | Client | Domain join, local admin, Remote Desktop |
-| `Install-SplunkForwarder.ps1` | DC, client | Install and configure the Splunk forwarder |
-| `Install-SysmonClient.ps1` | Client | Optional: install Sysmon and forward its log |
+| `Join-LabClient.ps1` | Both clients | Domain join, local admin, Remote Desktop |
+| `Install-SplunkForwarder.ps1` | DC, victim | Install and configure the Splunk forwarder |
+| `Install-SysmonClient.ps1` | Victim | Install Sysmon and forward its log |
 | `update-sysmonconfig.ps1` | DC | Apply a newer Sysmon configuration |
 
 All scripts can be run again safely and have full help:
@@ -100,5 +107,5 @@ All scripts can be run again safely and have full help:
 For remote access from home to Proxmox and Splunk, see
 [TAILSCALE-SETUP.md](TAILSCALE-SETUP.md).
 
-**Tip:** snapshot both VMs once setup is done, so you can reset after each
+**Tip:** snapshot all three VMs once setup is done, so you can reset after each
 exercise.
