@@ -35,7 +35,9 @@ search_enabled: true
 heading_anchors: true
 color_scheme: light
 
+# Header buttons. The ZIP link always serves the latest main branch.
 aux_links:
+  "Download ZIP": https://github.com/kenvb/BlueTeamTraining/archive/refs/heads/main.zip
   "View on GitHub": https://github.com/kenvb/BlueTeamTraining
 
 gh_edit_link: true
