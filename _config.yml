@@ -68,6 +68,70 @@ defaults:
       title: Remote access (Tailscale)
       nav_order: 3
 
+  # Assignments: Dutch files under "Opdrachten (NL)", *-en.md files under
+  # "Assignments (EN)". Titles are set here so the sidebar follows the file
+  # numbers; the assignment files themselves stay untouched.
+  - scope:
+      path: Assignments/01-someone-looking-around.md
+    values:
+      title: "01 · Iemand kijkt rond"
+      parent: Opdrachten (NL)
+      nav_order: 1
+  - scope:
+      path: Assignments/01-someone-looking-around-en.md
+    values:
+      title: "01 · Someone looking around"
+      parent: Assignments (EN)
+      nav_order: 1
+  - scope:
+      path: Assignments/02-noisy-logins.md
+    values:
+      title: "02 · Druk verkeer bij het aanmelden"
+      parent: Opdrachten (NL)
+      nav_order: 2
+  - scope:
+      path: Assignments/02-noisy-logins-en.md
+    values:
+      title: "02 · Noisy logins"
+      parent: Assignments (EN)
+      nav_order: 2
+  - scope:
+      path: Assignments/03-ticket-harvest.md
+    values:
+      title: "03 · Ticketoogst"
+      parent: Opdrachten (NL)
+      nav_order: 3
+  - scope:
+      path: Assignments/03-ticket-harvest-en.md
+    values:
+      title: "03 · Ticket harvest"
+      parent: Assignments (EN)
+      nav_order: 3
+  - scope:
+      path: Assignments/04-staying-power.md
+    values:
+      title: "04 · Blijven plakken"
+      parent: Opdrachten (NL)
+      nav_order: 4
+  - scope:
+      path: Assignments/04-staying-power-en.md
+    values:
+      title: "04 · Staying power"
+      parent: Assignments (EN)
+      nav_order: 4
+  - scope:
+      path: Assignments/05-reaching-the-crown-jewels.md
+    values:
+      title: "05 · Naar het kroonjuweel"
+      parent: Opdrachten (NL)
+      nav_order: 5
+  - scope:
+      path: Assignments/05-reaching-the-crown-jewels-en.md
+    values:
+      title: "05 · Reaching the crown jewels"
+      parent: Assignments (EN)
+      nav_order: 5
+
 # Only the guides become pages; scripts and data stay in the repo only.
 exclude:
   - "*.ps1"
