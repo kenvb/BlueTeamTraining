@@ -133,6 +133,13 @@ param(
     [Parameter()]
     [switch]$SkipAutomaticReboot,
 
+    # Script to run (with -PostSetup) once stage 2 has completed, also when
+    # stage 2 runs from the resume task after a restart. Setup-DC01.ps1
+    # uses this to install the forwarder and the workstation GPO.
+    [Parameter()]
+    [AllowEmptyString()]
+    [string]$PostSetupScript = "",
+
     [Parameter(DontShow)]
     [switch]$Resume
 )
@@ -322,6 +329,7 @@ function Save-BootstrapState {
         LabPassword                      = $LabPassword
         DirectoryServicesRestorePassword = $DirectoryServicesRestorePassword
         SysmonConfigPath                 = $SysmonConfigPath
+        PostSetupScript                  = $PostSetupScript
     }
 
     $state |
@@ -372,6 +380,11 @@ function Restore-BootstrapState {
         [string]$state.DirectoryServicesRestorePassword
 
     $script:SysmonConfigPath = [string]$state.SysmonConfigPath
+
+    # Older state files do not have this property.
+    if ($state.PSObject.Properties["PostSetupScript"]) {
+        $script:PostSetupScript = [string]$state.PostSetupScript
+    }
 
     Write-LabLog "Restored bootstrap state from $StatePath."
 }
@@ -2410,6 +2423,45 @@ function Invoke-ForestPromotion {
 # Stage 2
 # ---------------------------------------------------------------------------
 
+function Invoke-PostSetupScript {
+    [CmdletBinding()]
+    param()
+
+    if ([string]::IsNullOrWhiteSpace($PostSetupScript)) {
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $PostSetupScript -PathType Leaf)) {
+        Write-LabLog `
+            -Message "Post-setup script not found: $PostSetupScript" `
+            -Level "WARN"
+        return
+    }
+
+    # Separate process, so the post-setup script's own error handling and
+    # exit codes do not affect this script.
+    Write-LabLog "Running post-setup script $PostSetupScript."
+
+    & powershell.exe `
+        -NoProfile `
+        -ExecutionPolicy Bypass `
+        -File $PostSetupScript `
+        -PostSetup
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-LabLog `
+            -Message (
+                "Post-setup script exited with code {0}. See its log in {1}." -f
+                $LASTEXITCODE,
+                $LabRoot
+            ) `
+            -Level "WARN"
+    }
+    else {
+        Write-LabLog "Post-setup script completed."
+    }
+}
+
 function Invoke-StageTwo {
     [CmdletBinding()]
     param()
@@ -2460,6 +2512,8 @@ function Invoke-StageTwo {
     }
 
     Write-LabLog "Blue-team AD bootstrap completed."
+
+    Invoke-PostSetupScript
 
     Write-Host ""
     Write-Host "Bootstrap completed."

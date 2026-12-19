@@ -25,6 +25,11 @@
     script, the same config the DC uses, so clients and DC log the same
     things.
 
+.PARAMETER SkipForwarderInput
+    Only install Sysmon; leave the forwarder alone. The setup scripts use
+    this when they run Install-SplunkForwarder.ps1 afterwards, which adds
+    the Sysmon input itself.
+
 .PARAMETER SplunkHome
     Universal Forwarder install folder. Default: C:\Program Files\SplunkUniversalForwarder
 
@@ -40,7 +45,8 @@ param(
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'sysmonconfig.xml'),
     [string]$SplunkHome = "$env:ProgramFiles\SplunkUniversalForwarder",
     [ValidateNotNullOrEmpty()]
-    [string]$Index = 'main'
+    [string]$Index = 'main',
+    [switch]$SkipForwarderInput
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,36 +68,49 @@ if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
 $config = (Resolve-Path -LiteralPath $ConfigPath).Path
 Write-Host "Using Sysmon config: $config"
 
-# --- 2. Download Sysmon -------------------------------------------------------
-$zip = Join-Path $work 'Sysmon.zip'
-Write-Host 'Downloading Sysmon from Sysinternals...'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://download.sysinternals.com/files/Sysmon.zip' -OutFile $zip
-Expand-Archive -Path $zip -DestinationPath $work -Force
+# --- 2. Install Sysmon, or update the config if it is already there ---------
+# An existing Sysmon can be Sysinternals Sysmon64 or the built-in Windows
+# Sysmon (service "Sysmon"). Only one Sysmon can run on a machine, so reuse
+# whichever is installed and apply the config with its own binary.
+$existing = Get-CimInstance Win32_Service -Filter "Name='Sysmon64' OR Name='Sysmon'" |
+    Select-Object -First 1
 
-$exeName = if ([Environment]::Is64BitOperatingSystem) { 'Sysmon64.exe' } else { 'Sysmon.exe' }
-$svcName = [IO.Path]::GetFileNameWithoutExtension($exeName)
-$downloaded = Join-Path $work $exeName
-
-# --- 3. Install, or update the config if already installed --------------------
-$existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
 if ($existing) {
-    # Use the installed binary to apply the config, so versions match.
-    $installed = Join-Path $env:windir $exeName
-    $tool = if (Test-Path $installed) { $installed } else { $downloaded }
-    Write-Host "Sysmon is already installed; applying config with $tool"
+    $svcName = $existing.Name
+    $tool = ($existing.PathName -replace '^"([^"]+)".*$', '$1') -replace '^(\S+\.exe).*$', '$1'
+    if (-not (Test-Path -LiteralPath $tool)) {
+        throw "Sysmon service '$svcName' exists, but its program '$tool' was not found."
+    }
+    Write-Host "Sysmon is already installed ($svcName); applying config with $tool"
     & $tool -c $config
 } else {
+    $zip = Join-Path $work 'Sysmon.zip'
+    Write-Host 'Downloading Sysmon from Sysinternals...'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://download.sysinternals.com/files/Sysmon.zip' -OutFile $zip
+    Expand-Archive -Path $zip -DestinationPath $work -Force
+
+    $exeName = if ([Environment]::Is64BitOperatingSystem) { 'Sysmon64.exe' } else { 'Sysmon.exe' }
+    $svcName = [IO.Path]::GetFileNameWithoutExtension($exeName)
     Write-Host 'Installing Sysmon...'
-    & $downloaded -accepteula -i $config
+    & (Join-Path $work $exeName) -accepteula -i $config
 }
 
 $sysmonSvc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($sysmonSvc -and $sysmonSvc.Status -ne 'Running') {
+    Start-Service -Name $svcName -ErrorAction SilentlyContinue
+    $sysmonSvc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+}
 if (-not $sysmonSvc -or $sysmonSvc.Status -ne 'Running') {
     throw "Sysmon service '$svcName' is not running after install. Check the output above."
 }
 Write-Host "Sysmon service '$svcName' is running."
 
-# --- 4. Universal Forwarder input for the Sysmon channel -----------------------
+if ($SkipForwarderInput) {
+    Write-Host 'Forwarder input skipped (-SkipForwarderInput).'
+    exit 0
+}
+
+# --- 3. Universal Forwarder input for the Sysmon channel -----------------------
 if (-not (Test-Path $SplunkHome)) {
     throw "Splunk Universal Forwarder not found at '$SplunkHome'. Pass -SplunkHome with the right folder."
 }
@@ -131,7 +150,7 @@ if (Test-Path -LiteralPath $oldApp) {
     Write-Host "Removed old app $oldApp."
 }
 
-# --- 5. Let the forwarder's service account read the Sysmon log ----------------
+# --- 4. Let the forwarder's service account read the Sysmon log ----------------
 # Newer forwarders run as the low-privilege 'NT SERVICE\SplunkForwarder' account
 # instead of LocalSystem. That account needs to be in 'Event Log Readers'
 # (looked up by SID, so it also works on Dutch-language Windows).
@@ -158,7 +177,7 @@ if ($account -and $account -notin @('LocalSystem', 'NT AUTHORITY\SYSTEM')) {
     Write-Host 'Forwarder runs as LocalSystem; it can already read the Sysmon log.'
 }
 
-# --- 6. Restart the forwarder and check --------------------------------------
+# --- 5. Restart the forwarder and check --------------------------------------
 Write-Host 'Restarting the Splunk forwarder...'
 Restart-Service -Name SplunkForwarder
 

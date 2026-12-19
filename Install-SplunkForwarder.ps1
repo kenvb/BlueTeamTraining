@@ -61,6 +61,11 @@
 .PARAMETER ExpectedSha256
     Optional. The SHA256 hash that the MSI must have (from splunk.com).
 
+.PARAMETER HostName
+    Host name the events are sent with (the "host" field in Splunk).
+    Default: this computer's current name. Setup-WS01.ps1 passes the new
+    name, because the rename only takes effect after the join restart.
+
 .PARAMETER Index
     The Splunk index for the events. The index must exist on the
     indexer, otherwise the events are dropped. Default "main".
@@ -105,6 +110,9 @@ param(
     [string]$DownloadUrl = 'https://download.splunk.com/products/universalforwarder/releases/10.6.2.5/windows/splunkforwarder-10.6.2.5-b07ce3b48d58-windows-x64.msi',
 
     [string]$ExpectedSha256,
+
+    [ValidatePattern('^[A-Za-z0-9-]{1,63}$')]
+    [string]$HostName = $env:COMPUTERNAME,
 
     [ValidatePattern('^[a-z0-9_][a-z0-9_-]*$')]
     [string]$Index = 'main',
@@ -301,7 +309,7 @@ server = ${SplunkServer}:$ReceiverPort
     $inputs = [Text.StringBuilder]::new()
     [void]$inputs.AppendLine('# Managed by Install-SplunkForwarder.ps1. Changes are overwritten.')
     [void]$inputs.AppendLine('[default]')
-    [void]$inputs.AppendLine("host = $env:COMPUTERNAME")
+    [void]$inputs.AppendLine("host = $HostName")
     [void]$inputs.AppendLine('')
 
     # Sysmon uses XML, which the Splunk Add-on for Sysmon expects.
@@ -411,7 +419,7 @@ try {
     Write-Log 'Done.'
     Write-Host ''
     Write-Host 'Check in Splunk with:'
-    Write-Host "    index=$Index host=$env:COMPUTERNAME | stats count by source"
+    Write-Host "    index=$Index host=$HostName | stats count by source"
     Write-Host ''
     Write-Host 'Forwarder logs on this server:'
     Write-Host "    $InstallDir\var\log\splunk\splunkd.log"

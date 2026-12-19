@@ -57,74 +57,82 @@ flowchart TB
 
 ## Network plan
 
-All machines share one lab network. The commands below use this example plan;
-**you can choose your own addresses**, just use them consistently in every
-command.
+All machines share one lab network. The setup scripts use this example plan
+as their defaults; **you can choose your own addresses**, just pass them
+consistently to every setup script.
 
 | Machine | Example IP | Set by |
 | --- | --- | --- |
 | Gateway | `10.10.10.1` | your router / Proxmox network |
-| DC01 (domain controller, DNS) | `10.10.10.10` | `Deploy-server.ps1 -ConfigureNetwork` |
+| DC01 (domain controller, DNS) | `10.10.10.10` | `Setup-DC01.ps1` |
 | WS01 (victim) | `10.10.10.21` | you, in Windows network settings (or DHCP) |
 | WS02 (attacker) | `10.10.10.22` | you, in Windows network settings (or DHCP) |
 | Splunk | `10.10.10.201` | the Splunk container ([SPLUNK-SETUP.md](SPLUNK-SETUP.md)) |
 
-The clients need their own address before you join them. `Join-LabClient.ps1`
-does not change it; it only points the client's DNS to the DC.
+The clients need their own address before you run their setup script.
+`Setup-WS01.ps1` and `Setup-WS02.ps1` don't change it; they only point the
+client's DNS to the DC.
 
 ## Setup
 
-Run all scripts from an elevated PowerShell. Get the files with the
-**Download ZIP** button (or from GitHub) and extract them to `C:\Lab` on each
-machine. Then run `Get-ChildItem C:\Lab\*.ps1 | Unblock-File` and
-`Set-ExecutionPolicy Bypass -Scope Process`.
-
-### 1. Domain controller
-
-```powershell
-C:\Lab\Deploy-server.ps1 -ConfigureNetwork -IPAddress 10.10.10.10 -PrefixLength 24 -DefaultGateway 10.10.10.1
-```
-
-Don't forget `-ConfigureNetwork`: without it the server keeps its current
-(DHCP) address and becomes a DC on that address.
-
-The server renames itself to DC01, becomes a DC and restarts (up to twice).
-Setup continues automatically after each restart. When
-`C:\Lab\Bootstrap-BlueTeamAD.log` ends with *Blue-team AD bootstrap completed*,
+Each machine has one setup script. On each machine, get the files with the
+**Download ZIP** button (or from GitHub) and extract the ZIP, for example to
+your Downloads folder. Open an elevated PowerShell in the extracted folder and
 run:
 
 ```powershell
-cd C:\Lab
-.\New-WorkstationLoggingGpo.ps1                              # logging GPO for workstations
-.\Install-SplunkForwarder.ps1 -SplunkServer 10.10.10.201     # forward DC logs
+cd $HOME\Downloads\BlueTeamTraining-main     # wherever you extracted it
+Get-ChildItem *.ps1 | Unblock-File
+Set-ExecutionPolicy Bypass -Scope Process
 ```
 
-### 2. Windows 11 clients
+Logs end up in `C:\Lab` on each machine.
 
-Give each client its own IP address first (see [Network plan](#network-plan)).
-Then join both with the same script. `-DcIpAddress` is the address of the
-**DC**, so it is the same on both clients. Sign in with `LAB\labadmin` when
-prompted; each client restarts afterwards.
+The defaults follow the [network plan](#network-plan). With other addresses,
+add parameters such as `-IPAddress`, `-DcIpAddress` or `-SplunkServer`
+(see `Get-Help .\Setup-DC01.ps1 -Full`). All setup scripts can be run again
+safely: they skip what is already done and repair what is missing.
+
+### 1. Domain controller (DC01)
 
 ```powershell
-cd C:\Lab
-.\Join-LabClient.ps1 -ComputerName WS01 -DcIpAddress 10.10.10.10   # on the victim
-.\Join-LabClient.ps1 -ComputerName WS02 -DcIpAddress 10.10.10.10   # on the attacker
+.\Setup-DC01.ps1
 ```
 
-**Victim (WS01) only:** after the restart, run:
+Sets the static IP, renames the server to DC01, creates the domain, users and
+logging, then adds the workstation logging GPO, Sysmon and the Splunk
+forwarder. The server restarts up to twice and continues by itself. It is done
+when `C:\Lab\Setup-DC01.log` ends with *DC01 setup finished*.
+
+Sysmon: if this Windows build has the built-in Sysmon feature, that one is
+used; otherwise Sysinternals Sysmon is downloaded.
+
+### 2. Victim (WS01)
+
+Give the client its own IP address first (see [Network plan](#network-plan)),
+and wait until the DC is finished. Then:
 
 ```powershell
-cd C:\Lab
-.\Install-SplunkForwarder.ps1 -SplunkServer 10.10.10.201
-.\Install-SysmonClient.ps1
+.\Setup-WS01.ps1
 ```
 
-**Attacker (WS02):** nothing more. It gets no forwarder and no Sysmon, so its
-activity only shows up in the logs of the DC and the victim. Put your tools in
-`C:\Lab`; it is excluded from Defender.
+Sign in with `LAB\labadmin` when prompted. The script joins the domain as
+WS01, installs Sysmon and the Splunk forwarder, and restarts once.
 
-### 3. Splunk
+### 3. Attacker (WS02)
+
+Give the client its own IP address first, then:
+
+```powershell
+.\Setup-WS02.ps1
+```
+
+Sign in with `LAB\labadmin` when prompted. The script joins the domain as WS02
+and restarts. No forwarder and no Sysmon, so its activity only shows up in the
+logs of the DC and the victim. Put your tools in `C:\Lab`; it is excluded from
+Defender.
+
+### 4. Splunk
 
 Install these add-ons on the Splunk instance:
 *Splunk Add-on for Microsoft Windows*, *Splunk Add-on for Sysmon* and
@@ -147,11 +155,14 @@ index=main | stats count by host, source
 
 | Script | Runs on | Purpose |
 | --- | --- | --- |
+| `Setup-DC01.ps1` | DC | **Start here:** runs the DC scripts below in order |
+| `Setup-WS01.ps1` | Victim | **Start here:** join, Sysmon, forwarder |
+| `Setup-WS02.ps1` | Attacker | **Start here:** join only |
 | `Deploy-server.ps1` | DC | Domain, users, logging, Sysmon, lockout policy |
 | `New-WorkstationLoggingGpo.ps1` | DC | Logging GPO for `Lab\Workstations` |
 | `Join-LabClient.ps1` | Both clients | Domain join, local admin, Remote Desktop |
 | `Install-SplunkForwarder.ps1` | DC, victim | Install and configure the Splunk forwarder |
-| `Install-SysmonClient.ps1` | Victim | Install Sysmon and forward its log |
+| `Install-SysmonClient.ps1` | Victim, DC | Install Sysmon (on the DC only when the built-in Sysmon is missing) |
 | `update-sysmonconfig.ps1` | DC | Apply a newer Sysmon configuration |
 
 All scripts can be run again safely and have full help:
