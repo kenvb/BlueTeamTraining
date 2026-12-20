@@ -33,13 +33,13 @@
     Apply the configuration also when it is equal to the last applied file.
 
 .EXAMPLE
-    .\Update-SysmonConfig.ps1
+    .\update-sysmonconfig.ps1
 
 .EXAMPLE
-    .\Update-SysmonConfig.ps1 -ConfigPath "\\contoso.local\NETLOGON\Sysmon\sysmonconfig.xml"
+    .\update-sysmonconfig.ps1 -ConfigPath "\\contoso.local\NETLOGON\Sysmon\sysmonconfig.xml"
 
 .EXAMPLE
-    .\Update-SysmonConfig.ps1 -ConfigUrl "https://example.local/sysmon/sysmonconfig.xml" -ExpectedSha256 "ABC123..."
+    .\update-sysmonconfig.ps1 -ConfigUrl "https://example.local/sysmon/sysmonconfig.xml" -ExpectedSha256 "ABC123..."
 
 .NOTES
     Run as administrator (or as SYSTEM from a scheduled task).

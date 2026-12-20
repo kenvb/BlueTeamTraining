@@ -7,7 +7,8 @@
 
 .DESCRIPTION
     Stage 1a (only when the server name must change):
-      - Copies the script to C:\Lab.
+      - Copies the script to C:\Lab\Bootstrap-BlueTeamAD.ps1, which the
+        resume task runs after each reboot.
       - Optionally configures a static IPv4 address.
       - Renames the server.
       - Creates a scheduled task to resume after reboot, then reboots.
@@ -45,6 +46,7 @@
 
 .NOTES
     This script is intended for an isolated, disposable training lab.
+    Setup-DC01.ps1 normally runs it for you.
 
     The bootstrap state file temporarily contains the DSRM password.
     Access is restricted to SYSTEM and local Administrators.
@@ -52,7 +54,7 @@
 .EXAMPLE
     Set-ExecutionPolicy Bypass -Scope Process -Force
 
-    C:\Lab\Bootstrap-BlueTeamAD.ps1 `
+    .\Deploy-server.ps1 `
         -DomainName "lab.local" `
         -NetBIOSName "LAB" `
         -ServerName "DC01" `
