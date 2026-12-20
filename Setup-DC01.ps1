@@ -24,7 +24,9 @@
     what is already in place. Existing users and passwords are not changed.
 
     All files of the lab ZIP must be next to this script. They are copied to
-    C:\Lab, because setup continues from there after each restart.
+    C:\Lab, because setup continues from there after each restart. A
+    splunkforwarder-*.msi next to this script is copied too and used
+    instead of downloading the forwarder.
 
 .PARAMETER IPAddress
     Static IPv4 address of the DC. Default: 10.10.10.10 (README network plan).
@@ -139,6 +141,16 @@ function Copy-LabFiles {
             Copy-Item -LiteralPath (Join-Path $source $file) -Destination $LabRoot -Force
         }
         Write-Log "Copied the lab files to $LabRoot."
+
+        # Install-SplunkForwarder.ps1 runs from C:\Lab and only looks for a
+        # downloaded forwarder MSI next to itself, so copy one along.
+        $msiFiles = @(Get-ChildItem -Path $source -Filter 'splunkforwarder-*.msi' -File -ErrorAction SilentlyContinue)
+        foreach ($msi in $msiFiles) {
+            $target = Join-Path $LabRoot $msi.Name
+            if ((Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).Length -eq $msi.Length) { continue }
+            Copy-Item -LiteralPath $msi.FullName -Destination $LabRoot -Force
+            Write-Log "Copied $($msi.Name) to $LabRoot."
+        }
     }
 }
 

@@ -82,7 +82,12 @@ if ($existing) {
         throw "Sysmon service '$svcName' exists, but its program '$tool' was not found."
     }
     Write-Host "Sysmon is already installed ($svcName); applying config with $tool"
+    # A rejected config leaves Sysmon running with the old one, so the
+    # service check below would not notice: check the exit code.
     & $tool -c $config
+    if ($LASTEXITCODE -ne 0) {
+        throw "Sysmon did not accept the config '$config' (exit code $LASTEXITCODE). See the output above."
+    }
 } else {
     $zip = Join-Path $work 'Sysmon.zip'
     Write-Host 'Downloading Sysmon from Sysinternals...'
@@ -93,6 +98,9 @@ if ($existing) {
     $svcName = [IO.Path]::GetFileNameWithoutExtension($exeName)
     Write-Host 'Installing Sysmon...'
     & (Join-Path $work $exeName) -accepteula -i $config
+    if ($LASTEXITCODE -ne 0) {
+        throw "Sysmon installation failed (exit code $LASTEXITCODE). See the output above."
+    }
 }
 
 $sysmonSvc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
@@ -128,10 +136,15 @@ $current = Get-Content -LiteralPath $inputsConf -Raw
 if ($current.Contains($stanza)) {
     Write-Host "Sysmon input already present in $inputsConf."
 } else {
+    # Per-stanza host, like Install-SplunkForwarder.ps1 writes it: take the
+    # name from the file's [default] section, which that script set.
+    $hostName = $env:COMPUTERNAME
+    if ($current -match '(?m)^\s*host\s*=\s*(\S+)\s*$') { $hostName = $Matches[1] }
     $lines = @(
         ''
         $stanza
         'disabled = 0'
+        "host = $hostName"
         "index = $Index"
         'start_from = oldest'
         'current_only = 0'

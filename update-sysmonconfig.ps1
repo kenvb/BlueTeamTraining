@@ -78,18 +78,21 @@ function Write-Log {
     }
 }
 
+function Get-SysmonService {
+    # Built-in Sysmon runs as service "Sysmon", Sysinternals Sysmon as
+    # "Sysmon64" (or "Sysmon" for its 32-bit build).
+    return Get-CimInstance -ClassName Win32_Service -Filter "Name='Sysmon' OR Name='Sysmon64'" -ErrorAction SilentlyContinue |
+           Select-Object -First 1
+}
+
 function Find-SysmonExe {
-    # Built-in Sysmon is in System32. Standalone Sysmon copies itself to the Windows folder.
-    $candidates = @(
-        "$env:SystemRoot\System32\Sysmon.exe",
-        "$env:SystemRoot\Sysmon64.exe",
-        "$env:SystemRoot\Sysmon.exe"
-    )
-    foreach ($path in $candidates) {
-        if (Test-Path $path) { return $path }
-    }
-    $cmd = Get-Command -Name 'sysmon.exe', 'sysmon64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
+    # Use the program of the installed Sysmon service: the built-in
+    # System32\Sysmon.exe cannot configure a Sysinternals Sysmon64 service,
+    # and the other way round.
+    param($Service)
+    $path = [Environment]::ExpandEnvironmentVariables(
+        ($Service.PathName -replace '^"([^"]+)".*$', '$1') -replace '^(\S+\.exe).*$', '$1')
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
     return $null
 }
 
@@ -105,15 +108,14 @@ try {
     }
 
     # --- 2. Sysmon check ----------------------------------------------------
-    $SysmonExe = Find-SysmonExe
-    if (-not $SysmonExe) { throw 'Sysmon.exe not found. Install and enable Sysmon first.' }
-    Write-Log "Sysmon found: $SysmonExe"
-
-    $service = Get-Service -Name 'Sysmon*' -ErrorAction SilentlyContinue |
-               Where-Object { $_.Name -notlike 'SysmonDrv*' } | Select-Object -First 1
-    if (-not $service) { throw 'Sysmon service not found. Run "sysmon -i" first.' }
-    if ($service.Status -ne 'Running') { throw "Sysmon service '$($service.Name)' is $($service.Status)." }
+    $service = Get-SysmonService
+    if (-not $service) { throw 'Sysmon service not found. Install Sysmon first ("sysmon -i").' }
+    if ($service.State -ne 'Running') { throw "Sysmon service '$($service.Name)' is $($service.State)." }
     Write-Log "Sysmon service '$($service.Name)' is running."
+
+    $SysmonExe = Find-SysmonExe -Service $service
+    if (-not $SysmonExe) { throw "Program of Sysmon service '$($service.Name)' not found: $($service.PathName)" }
+    Write-Log "Sysmon found: $SysmonExe"
 
     # --- 3. Get the file (download or copy) ---------------------------------
     if ($ConfigUrl -match '^https?://') {

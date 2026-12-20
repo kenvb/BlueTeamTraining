@@ -30,7 +30,9 @@
         (C:\Users, C:\Windows\Temp, C:\Lab).
       - Enables Network Discovery, WMI and File and Printer Sharing
         firewall rules on all profiles.
-      - Enables the built-in Windows Server 2025 Sysmon feature.
+      - Enables the built-in Windows Server 2025 Sysmon feature, or
+        reuses a Sysmon that is already installed (built-in or
+        Sysinternals).
       - Applies an optional Sysmon XML configuration.
 
 .ASSUMPTIONS
@@ -39,7 +41,6 @@
     - Desktop Experience or Server Core with PowerShell.
     - The script runs from an elevated PowerShell console.
     - The VM is connected to an isolated lab network.
-    - No standalone Sysinternals Sysmon installation is present.
     - users.csv remains available at the configured path after reboot.
 
 .NOTES
@@ -2050,11 +2051,49 @@ function Enable-LabFirewallRules {
 # Built-in Windows Server 2025 Sysmon
 # ---------------------------------------------------------------------------
 
-function Enable-LabSysmon {
+function Get-LabSysmonService {
     [CmdletBinding()]
     param()
 
-    Write-LabLog "Checking built-in Windows Sysmon."
+    # Built-in Windows Sysmon runs as service "Sysmon", Sysinternals Sysmon
+    # as "Sysmon64" (or "Sysmon" for its 32-bit build). Only one Sysmon can
+    # be installed on a machine.
+    return Get-CimInstance `
+        -ClassName Win32_Service `
+        -Filter "Name='Sysmon' OR Name='Sysmon64'" `
+        -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+}
+
+function Invoke-SysmonConfigUpdate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SysmonExecutable
+    )
+
+    Write-LabLog (
+        "Updating Sysmon configuration from '{0}' with {1}." -f
+        $SysmonConfigPath,
+        $SysmonExecutable
+    )
+
+    & $SysmonExecutable `
+        -c `
+        $SysmonConfigPath
+
+    if ($LASTEXITCODE -ne 0) {
+        throw (
+            "Sysmon configuration update failed with exit code {0}." -f
+            $LASTEXITCODE
+        )
+    }
+}
+
+function Install-BuiltInSysmon {
+    [CmdletBinding()]
+    param()
 
     $feature = $null
 
@@ -2073,23 +2112,6 @@ function Enable-LabSysmon {
             "The built-in Sysmon optional feature is not available " +
             "on this Windows build. Install the latest cumulative " +
             "update or use Sysinternals Sysmon instead."
-        )
-    }
-
-    $existingService = Get-Service `
-        -Name "Sysmon*" `
-        -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-
-    if (
-        $null -ne $existingService -and
-        $feature.State -ne "Enabled"
-    ) {
-        throw (
-            "A Sysmon service already exists, but the built-in " +
-            "Windows Sysmon feature is not enabled. A standalone " +
-            "Sysinternals Sysmon installation might be present. " +
-            "Remove it before continuing."
         )
     }
 
@@ -2120,106 +2142,117 @@ function Enable-LabSysmon {
         Write-LabLog "The built-in Sysmon feature is already enabled."
     }
 
+    $sysmonExecutable = $null
     $sysmonCommand = Get-Command `
         -Name "sysmon.exe" `
-        -ErrorAction SilentlyContinue
+        -CommandType Application `
+        -ErrorAction SilentlyContinue |
+        Select-Object -First 1
 
-    if ($null -eq $sysmonCommand) {
-        $candidatePaths = @(
+    if ($null -ne $sysmonCommand) {
+        $sysmonExecutable = $sysmonCommand.Source
+    }
+    else {
+        foreach ($candidatePath in @(
             "$env:SystemRoot\System32\sysmon.exe"
             "$env:SystemRoot\Sysmon.exe"
-        )
-
-        foreach ($candidatePath in $candidatePaths) {
+        )) {
             if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
-                $sysmonCommand = Get-Item `
-                    -LiteralPath $candidatePath `
-                    -ErrorAction Stop
-
+                $sysmonExecutable = $candidatePath
                 break
             }
         }
     }
 
-    if ($null -eq $sysmonCommand) {
+    if ($null -eq $sysmonExecutable) {
         throw (
             "The built-in Sysmon feature is enabled, but " +
             "sysmon.exe could not be found."
         )
     }
 
-    if ($sysmonCommand.PSObject.Properties.Name -contains "Source") {
-        $sysmonExecutable = $sysmonCommand.Source
-    }
-    else {
-        $sysmonExecutable = $sysmonCommand.FullName
-    }
-
-    $existingService = Get-Service `
-        -Name "Sysmon*" `
-        -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-
     $configExists =
         -not [string]::IsNullOrWhiteSpace($SysmonConfigPath) -and
-        (Test-Path `
-            -LiteralPath $SysmonConfigPath `
-            -PathType Leaf)
+        (Test-Path -LiteralPath $SysmonConfigPath -PathType Leaf)
 
-    if ($null -eq $existingService) {
-        if ($configExists) {
-            Write-LabLog (
-                "Installing built-in Sysmon with configuration '{0}'." -f
-                $SysmonConfigPath
-            )
-
-            & $sysmonExecutable `
-                -accepteula `
-                -i `
-                $SysmonConfigPath
-        }
-        else {
-            Write-LabLog `
-                -Message (
-                    "No Sysmon configuration file was found. " +
-                    "Installing Sysmon with its default configuration."
-                ) `
-                -Level "WARN"
-
-            & $sysmonExecutable `
-                -accepteula `
-                -i
-        }
-
-        if ($LASTEXITCODE -ne 0) {
-            throw (
-                "Sysmon installation failed with exit code {0}." -f
-                $LASTEXITCODE
-            )
-        }
-    }
-    elseif ($configExists) {
+    if ($configExists) {
         Write-LabLog (
-            "Updating Sysmon configuration from '{0}'." -f
+            "Installing built-in Sysmon with configuration '{0}'." -f
             $SysmonConfigPath
         )
 
         & $sysmonExecutable `
-            -c `
+            -accepteula `
+            -i `
             $SysmonConfigPath
+    }
+    else {
+        Write-LabLog `
+            -Message (
+                "No Sysmon configuration file was found. " +
+                "Installing Sysmon with its default configuration."
+            ) `
+            -Level "WARN"
 
-        if ($LASTEXITCODE -ne 0) {
+        & $sysmonExecutable `
+            -accepteula `
+            -i
+    }
+
+    if ($LASTEXITCODE -ne 0) {
+        throw (
+            "Sysmon installation failed with exit code {0}." -f
+            $LASTEXITCODE
+        )
+    }
+}
+
+function Enable-LabSysmon {
+    [CmdletBinding()]
+    param()
+
+    Write-LabLog "Checking Sysmon."
+
+    $configExists =
+        -not [string]::IsNullOrWhiteSpace($SysmonConfigPath) -and
+        (Test-Path -LiteralPath $SysmonConfigPath -PathType Leaf)
+
+    $existingService = Get-LabSysmonService
+
+    if ($null -ne $existingService) {
+        # Reuse whichever Sysmon is installed: the built-in one, or
+        # Sysinternals Sysmon that Install-SysmonClient.ps1 installed when
+        # the built-in feature was not available. Configure it with the
+        # service's own program; the built-in sysmon.exe cannot configure
+        # a Sysinternals Sysmon service, and the other way round.
+        $sysmonExecutable = [Environment]::ExpandEnvironmentVariables(
+            ($existingService.PathName -replace '^"([^"]+)".*$', '$1') -replace '^(\S+\.exe).*$', '$1'
+        )
+
+        if (-not (Test-Path -LiteralPath $sysmonExecutable -PathType Leaf)) {
             throw (
-                "Sysmon configuration update failed with exit code {0}." -f
-                $LASTEXITCODE
+                ("Sysmon service '{0}' exists, but its program '{1}' " +
+                "was not found.") -f
+                $existingService.Name,
+                $sysmonExecutable
             )
+        }
+
+        Write-LabLog (
+            "Sysmon is already installed (service '{0}', {1})." -f
+            $existingService.Name,
+            $sysmonExecutable
+        )
+
+        if ($configExists) {
+            Invoke-SysmonConfigUpdate -SysmonExecutable $sysmonExecutable
+        }
+        else {
+            Write-LabLog "No Sysmon configuration file was found. The configuration was not changed."
         }
     }
     else {
-        Write-LabLog (
-            "Sysmon is already installed. " +
-            "No configuration update was requested."
-        )
+        Install-BuiltInSysmon
     }
 
     & wevtutil.exe sl `
@@ -2234,10 +2267,15 @@ function Enable-LabSysmon {
             -Level "WARN"
     }
 
+    $serviceInfo = Get-LabSysmonService
+
+    if ($null -eq $serviceInfo) {
+        throw "Sysmon was installed, but no Sysmon service was found."
+    }
+
     $service = Get-Service `
-        -Name "Sysmon*" `
-        -ErrorAction Stop |
-        Select-Object -First 1
+        -Name $serviceInfo.Name `
+        -ErrorAction Stop
 
     if ($service.Status -ne "Running") {
         Start-Service `

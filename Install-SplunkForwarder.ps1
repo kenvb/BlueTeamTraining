@@ -306,6 +306,11 @@ server = ${SplunkServer}:$ReceiverPort
 
 "@
 
+    # The host is set in every stanza, not only under [default]: the
+    # forwarder writes etc\system\local\inputs.conf with [default] host =
+    # <computer name at install time>, and system\local outranks this app.
+    # After the join rename (Setup-WS01.ps1) that would keep the old name.
+    # A stanza's own setting wins over [default] from any file.
     $inputs = [Text.StringBuilder]::new()
     [void]$inputs.AppendLine('# Managed by Install-SplunkForwarder.ps1. Changes are overwritten.')
     [void]$inputs.AppendLine('[default]')
@@ -347,6 +352,7 @@ server = ${SplunkServer}:$ReceiverPort
         $collected++
         [void]$inputs.AppendLine("[WinEventLog://$($log.Name)]")
         [void]$inputs.AppendLine('disabled = 0')
+        [void]$inputs.AppendLine("host = $HostName")
         [void]$inputs.AppendLine("index = $Index")
         [void]$inputs.AppendLine('start_from = oldest')
         [void]$inputs.AppendLine('current_only = 0')
@@ -365,6 +371,7 @@ server = ${SplunkServer}:$ReceiverPort
         [void]$inputs.AppendLine('# DNS query log (DNS debug logging on the DC)')
         [void]$inputs.AppendLine("[monitor://$dnsLogPath]")
         [void]$inputs.AppendLine('disabled = 0')
+        [void]$inputs.AppendLine("host = $HostName")
         [void]$inputs.AppendLine("index = $Index")
         [void]$inputs.AppendLine('sourcetype = MSAD:NT6:DNS')
         [void]$inputs.AppendLine('')

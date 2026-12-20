@@ -36,6 +36,9 @@
 .PARAMETER DomainName
     DNS name of the domain. Default: lab.local.
 
+.PARAMETER NetBIOSName
+    NetBIOS name of the domain, as given to Setup-DC01.ps1. Default: LAB.
+
 .PARAMETER SkipRestart
     Do not restart automatically after the join.
 
@@ -59,6 +62,9 @@ param(
 
     [ValidatePattern('^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')]
     [string]$DomainName = 'lab.local',
+
+    [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
+    [string]$NetBIOSName = 'LAB',
 
     [switch]$SkipRestart
 )
@@ -105,7 +111,7 @@ try {
 
     # 1. Domain join (or, if already joined, only the user setup). The restart
     #    is done at the end, after Sysmon and the forwarder.
-    $joinArgs = @('-ComputerName', $ComputerName, '-DcIpAddress', $DcIpAddress, '-DomainName', $DomainName, '-SkipRestart')
+    $joinArgs = @('-ComputerName', $ComputerName, '-DcIpAddress', $DcIpAddress, '-DomainName', $DomainName, '-NetBIOSName', $NetBIOSName, '-SkipRestart')
     if ((Invoke-LabScript -Name 'Join-LabClient.ps1' -Arguments $joinArgs) -ne 0) {
         throw 'The domain join failed; Sysmon and the forwarder were not installed. See C:\Lab\Join-LabClient.log, fix the cause and run this script again.'
     }

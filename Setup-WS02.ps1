@@ -29,6 +29,9 @@
 .PARAMETER DomainName
     DNS name of the domain. Default: lab.local.
 
+.PARAMETER NetBIOSName
+    NetBIOS name of the domain, as given to Setup-DC01.ps1. Default: LAB.
+
 .PARAMETER SkipRestart
     Do not restart automatically after the join.
 
@@ -50,6 +53,9 @@ param(
     [ValidatePattern('^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')]
     [string]$DomainName = 'lab.local',
 
+    [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
+    [string]$NetBIOSName = 'LAB',
+
     [switch]$SkipRestart
 )
 
@@ -66,7 +72,7 @@ Write-Host "Setting up attacker client $ComputerName (DC $DcIpAddress). No Sysmo
 # Join-LabClient.ps1 restarts by itself after a new join, and skips the
 # join (and the restart) when the computer is already a member.
 $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$joinScript`"",
-    '-ComputerName', $ComputerName, '-DcIpAddress', $DcIpAddress, '-DomainName', $DomainName)
+    '-ComputerName', $ComputerName, '-DcIpAddress', $DcIpAddress, '-DomainName', $DomainName, '-NetBIOSName', $NetBIOSName)
 if ($SkipRestart) { $argList += '-SkipRestart' }
 
 $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -NoNewWindow -Wait -PassThru
