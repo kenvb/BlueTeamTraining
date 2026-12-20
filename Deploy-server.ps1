@@ -166,8 +166,10 @@ $LockoutThreshold = 5
 $LockoutMinutes = 15
 $DefaultDomainPolicyGuid = "{31B2F340-016D-11D2-945F-00C04FB984F9}"
 
-# Same Defender exclusions as Join-LabClient.ps1, so lab tools can run from
-# these folders. Weakens the DC on purpose; isolated lab only.
+# Same Defender exclusions as Join-LabClient.ps1, so lab tools (such as
+# PurpleSharp, which simulates the attacks for the assignments) can run
+# from these folders without Defender flagging them. Weakens the DC on
+# purpose; isolated lab only. Keep them.
 $DefenderExclusionPaths = @("C:\Users", "C:\Windows\Temp", "C:\Lab")
 
 # ---------------------------------------------------------------------------

@@ -34,6 +34,9 @@
       - Microsoft-Windows-Sysmon/Operational (as XML, when Sysmon is installed)
       - Microsoft-Windows-PowerShell/Operational, Windows PowerShell
       - Microsoft-Windows-Windows Defender/Operational
+      - Microsoft-Windows-WinRM/Operational
+      - Microsoft-Windows-TaskScheduler/Operational (switched on if it is
+        off, as it is by default)
       - Directory Service, DNS Server (domain controller only)
       - DNS query log file (DNS server with query logging enabled, see
         Deploy-server.ps1), as sourcetype MSAD:NT6:DNS
@@ -326,6 +329,11 @@ server = ${SplunkServer}:$ReceiverPort
         [pscustomobject]@{ Name = 'Microsoft-Windows-PowerShell/Operational';       Xml = $false }
         [pscustomobject]@{ Name = 'Windows PowerShell';                             Xml = $false }
         [pscustomobject]@{ Name = 'Microsoft-Windows-Windows Defender/Operational'; Xml = $false }
+        # Remote PowerShell sessions: on the client, where the session went
+        # and as whom; on the server, that a session was created.
+        [pscustomobject]@{ Name = 'Microsoft-Windows-WinRM/Operational';            Xml = $false }
+        # Scheduled tasks registered, started and what they ran.
+        [pscustomobject]@{ Name = 'Microsoft-Windows-TaskScheduler/Operational';    Xml = $false }
         [pscustomobject]@{ Name = 'Directory Service';                              Xml = $false }
         [pscustomobject]@{ Name = 'DNS Server';                                     Xml = $false }
     )
@@ -336,17 +344,25 @@ server = ${SplunkServer}:$ReceiverPort
     # Sysmon to add it.
     $collected = 0
     foreach ($log in $logs) {
-        $exists = $false
+        $logInfo = $null
         try {
-            $exists = [bool](Get-WinEvent -ListLog $log.Name -ErrorAction Stop)
+            $logInfo = Get-WinEvent -ListLog $log.Name -ErrorAction Stop
         }
         catch {
-            $exists = $false
+            $logInfo = $null
         }
 
-        if (-not $exists) {
+        if (-not $logInfo) {
             Write-Log "Event log '$($log.Name)' does not exist on this machine. Skipped."
             continue
+        }
+
+        # Some logs exist but are off by default (TaskScheduler/Operational,
+        # the "task history"); collecting them would then find nothing.
+        if (-not $logInfo.IsEnabled) {
+            & wevtutil.exe sl $log.Name /e:true
+            if ($LASTEXITCODE -eq 0) { Write-Log "Enabled event log '$($log.Name)'." }
+            else { Write-Log "Could not enable event log '$($log.Name)' (wevtutil exit $LASTEXITCODE)." 'WARN' }
         }
 
         $collected++

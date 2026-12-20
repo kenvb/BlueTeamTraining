@@ -277,8 +277,9 @@ function Enable-LabRemoteDesktop {
 }
 
 function Add-LabDefenderExclusions {
-    # Lets lab tooling (offensive tools, test binaries) run from these
-    # folders without Defender quarantining it. This weakens the client on
+    # Lets lab tooling (offensive tools, test binaries, PurpleSharp for the
+    # attack simulations) run from these folders without Defender
+    # quarantining it. This weakens the client on
     # purpose; only for an isolated lab.
     if (-not (Get-Command -Name Add-MpPreference -ErrorAction SilentlyContinue)) {
         Write-Log 'Microsoft Defender cmdlets not found. Path exclusions skipped.' 'WARN'
