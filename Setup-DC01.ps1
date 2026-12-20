@@ -52,11 +52,24 @@
 .PARAMETER ServerName
     Computer name of the DC. Default: DC01.
 
+.PARAMETER TimeZone
+    Windows time zone ID (see Get-TimeZone -ListAvailable). Default:
+    Romance Standard Time (Brussels). Use the same zone on every lab
+    machine, so the timelines in Splunk line up.
+
+.PARAMETER NtpServer
+    NTP servers the DC takes its time from. The clients take their time
+    from the DC. Default: 0.pool.ntp.org, 1.pool.ntp.org, 2.pool.ntp.org.
+    Needs outgoing UDP 123.
+
 .EXAMPLE
     .\Setup-DC01.ps1
 
 .EXAMPLE
     .\Setup-DC01.ps1 -IPAddress 192.168.50.10 -DefaultGateway 192.168.50.1 -SplunkServer 192.168.50.201
+
+.EXAMPLE
+    .\Setup-DC01.ps1 -TimeZone 'UTC' -NtpServer be.pool.ntp.org
 #>
 
 [CmdletBinding()]
@@ -83,6 +96,12 @@ param(
 
     [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
     [string]$ServerName = 'DC01',
+
+    [ValidateScript({ [bool][TimeZoneInfo]::FindSystemTimeZoneById($_) })]
+    [string]$TimeZone = 'Romance Standard Time',
+
+    [ValidateNotNullOrEmpty()]
+    [string[]]$NtpServer = @('0.pool.ntp.org', '1.pool.ntp.org', '2.pool.ntp.org'),
 
     # Internal: set by Deploy-server.ps1 when the domain setup has finished.
     [Parameter(DontShow)]
@@ -154,12 +173,62 @@ function Copy-LabFiles {
     }
 }
 
+function Set-LabTimeZone {
+    param([string]$Id)
+    if ((Get-TimeZone).Id -eq $Id) {
+        Write-Log "Time zone is already $Id."
+        return
+    }
+    Set-TimeZone -Id $Id
+    Write-Log "Time zone set to $Id."
+}
+
+# The DC is the time source of the domain (the clients sync with it after
+# the join; Kerberos fails beyond 5 minutes difference), so it takes its
+# own time from NTP. A failed sync is only a warning: the servers can be
+# unreachable now and still work later.
+function Set-LabNtpSource {
+    param([string[]]$Servers)
+
+    # The Hyper-V time provider would override NTP on a Hyper-V VM. Its
+    # key exists on every Windows install; turning it off is harmless on
+    # Proxmox or other hypervisors.
+    $vmicKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\VMICTimeProvider'
+    if (Test-Path $vmicKey) {
+        Set-ItemProperty -Path $vmicKey -Name 'Enabled' -Value 0 -Type DWord
+        Write-Log 'Hypervisor time provider (VMICTimeProvider) disabled.'
+    }
+
+    # 0x8: client mode, the usual flag for pool servers.
+    $peerList = ($Servers | ForEach-Object { "$_,0x8" }) -join ' '
+    & w32tm.exe /config "/manualpeerlist:$peerList" /syncfromflags:manual /reliable:yes /update | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "w32tm /config failed (exit $LASTEXITCODE). The NTP source was not set." 'WARN'
+        return
+    }
+
+    Restart-Service -Name 'w32time' -Force
+    Write-Log "NTP source set to $($Servers -join ', ')."
+
+    & w32tm.exe /resync /rediscover | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Log 'Clock synchronized with NTP.'
+    }
+    else {
+        Write-Log "Could not sync with NTP yet (w32tm exit $LASTEXITCODE). Check that UDP 123 to the internet is allowed; Windows keeps retrying." 'WARN'
+    }
+}
+
 # --- Phase 1: domain controller (Deploy-server.ps1) ---------------------------
 function Invoke-DomainSetup {
     Copy-LabFiles
 
     # Read back by the post-setup phase, which runs after the restarts.
-    @{ SplunkServer = $SplunkServer } | ConvertTo-Json | Set-Content -Path $SettingsFile -Encoding UTF8
+    @{ SplunkServer = $SplunkServer; TimeZone = $TimeZone; NtpServer = $NtpServer } |
+        ConvertTo-Json | Set-Content -Path $SettingsFile -Encoding UTF8
+
+    # Right away, so every log from here on uses the lab time zone.
+    Set-LabTimeZone -Id $TimeZone
 
     $arguments = @(
         '-DomainName', $DomainName,
@@ -189,13 +258,28 @@ function Invoke-DomainSetup {
 # --- Phase 2: GPO, Sysmon, forwarder (runs after Deploy-server.ps1) -----------
 function Invoke-PostSetup {
     $server = $SplunkServer
+    $zone = $TimeZone
+    $ntp = $NtpServer
     if (Test-Path $SettingsFile) {
         $saved = Get-Content -Path $SettingsFile -Raw | ConvertFrom-Json
         if ($saved.SplunkServer) { $server = [string]$saved.SplunkServer }
+        # Older settings files do not have these.
+        if ($saved.PSObject.Properties['TimeZone'] -and $saved.TimeZone) { $zone = [string]$saved.TimeZone }
+        if ($saved.PSObject.Properties['NtpServer'] -and $saved.NtpServer) { $ntp = [string[]]@($saved.NtpServer) }
     }
 
-    Write-Log "Phase 2: workstation GPO, Sysmon and Splunk forwarder (Splunk: $server)."
+    Write-Log "Phase 2: time, workstation GPO, Sysmon and Splunk forwarder (Splunk: $server)."
     $failed = @()
+
+    # Again here: the server is now the domain's time source (PDC).
+    try {
+        Set-LabTimeZone -Id $zone
+        Set-LabNtpSource -Servers $ntp
+    }
+    catch {
+        Write-Log "Time settings failed: $($_.Exception.Message)" 'WARN'
+        $failed += 'time settings'
+    }
 
     if ((Invoke-LabScript -Name 'New-WorkstationLoggingGpo.ps1') -ne 0) { $failed += 'workstation GPO' }
 

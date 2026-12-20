@@ -50,7 +50,7 @@ flowchart TB
   (*Settings > Forwarding and receiving*). See [SPLUNK-SETUP.md](SPLUNK-SETUP.md)
   to install one as a Proxmox container.
 - Internet access for the DC and the victim, to download the Splunk forwarder
-  and Sysmon
+  and Sysmon; the DC also needs outgoing NTP (UDP 123) to `pool.ntp.org`
 - An IP address for each client on the lab network: either set a fixed
   address yourself, or use a DHCP server on that network (the scripts don't
   provide one). With DHCP, keep the DC and Splunk addresses outside its range.
@@ -90,8 +90,16 @@ Logs end up in `C:\Lab` on each machine.
 
 The defaults follow the [network plan](#network-plan). With other addresses,
 add parameters such as `-IPAddress`, `-DcIpAddress` or `-SplunkServer`
-(see `Get-Help .\Setup-DC01.ps1 -Full`). All setup scripts can be run again
-safely: they skip what is already done and repair what is missing.
+(see `Get-Help .\Setup-DC01.ps1 -Full`).
+
+All machines get the time zone *Romance Standard Time* (Brussels), so the
+timelines of the DC and the victim line up in Splunk. Pass the same
+`-TimeZone` to every setup script for another zone. The DC takes its time
+from `pool.ntp.org` (change it with `-NtpServer`); the clients take theirs
+from the DC.
+
+All setup scripts can be run again safely: they skip what is already done
+and repair what is missing.
 
 ### 1. Domain controller (DC01)
 

@@ -39,6 +39,11 @@
 .PARAMETER NetBIOSName
     NetBIOS name of the domain, as given to Setup-DC01.ps1. Default: LAB.
 
+.PARAMETER TimeZone
+    Windows time zone ID (see Get-TimeZone -ListAvailable). Default:
+    Romance Standard Time (Brussels), the same as Setup-DC01.ps1. After
+    the join the clock itself is synced with the DC.
+
 .PARAMETER SkipRestart
     Do not restart automatically after the join.
 
@@ -65,6 +70,9 @@ param(
 
     [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
     [string]$NetBIOSName = 'LAB',
+
+    [ValidateScript({ [bool][TimeZoneInfo]::FindSystemTimeZoneById($_) })]
+    [string]$TimeZone = 'Romance Standard Time',
 
     [switch]$SkipRestart
 )
@@ -108,6 +116,12 @@ try {
 
     $wasJoined = Test-Joined
     Write-Log "Setting up victim client $ComputerName (DC $DcIpAddress, Splunk $SplunkServer)."
+
+    # Same time zone as the DC, so the timelines in Splunk line up.
+    if ((Get-TimeZone).Id -ne $TimeZone) {
+        Set-TimeZone -Id $TimeZone
+        Write-Log "Time zone set to $TimeZone."
+    }
 
     # 1. Domain join (or, if already joined, only the user setup). The restart
     #    is done at the end, after Sysmon and the forwarder.

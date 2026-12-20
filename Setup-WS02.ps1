@@ -32,6 +32,11 @@
 .PARAMETER NetBIOSName
     NetBIOS name of the domain, as given to Setup-DC01.ps1. Default: LAB.
 
+.PARAMETER TimeZone
+    Windows time zone ID (see Get-TimeZone -ListAvailable). Default:
+    Romance Standard Time (Brussels), the same as Setup-DC01.ps1. After
+    the join the clock itself is synced with the DC.
+
 .PARAMETER SkipRestart
     Do not restart automatically after the join.
 
@@ -56,6 +61,9 @@ param(
     [ValidatePattern('^[A-Za-z0-9-]{1,15}$')]
     [string]$NetBIOSName = 'LAB',
 
+    [ValidateScript({ [bool][TimeZoneInfo]::FindSystemTimeZoneById($_) })]
+    [string]$TimeZone = 'Romance Standard Time',
+
     [switch]$SkipRestart
 )
 
@@ -68,6 +76,13 @@ if (-not (Test-Path $joinScript)) {
 }
 
 Write-Host "Setting up attacker client $ComputerName (DC $DcIpAddress). No Sysmon, no forwarder."
+
+# Same time zone as the DC and the victim: its activity is compared with
+# their logs.
+if ((Get-TimeZone).Id -ne $TimeZone) {
+    Set-TimeZone -Id $TimeZone
+    Write-Host "Time zone set to $TimeZone."
+}
 
 # Join-LabClient.ps1 restarts by itself after a new join, and skips the
 # join (and the restart) when the computer is already a member.
