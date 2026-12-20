@@ -13,7 +13,8 @@
     the next Group Policy refresh (or restart):
 
       - Advanced audit policy (logons, process creation, account and group
-        changes, scheduled tasks, firewall rule changes, USB devices, ...)
+        changes, scheduled tasks, firewall rule changes, USB devices,
+        access to file shares and named pipes, ...)
       - "Force audit policy subcategory settings"
       - Command line in Security event 4688
       - PowerShell module logging, script block logging and transcription
@@ -72,6 +73,13 @@ $AuditSettings = @(
     [pscustomobject]@{ Name = 'Other Logon/Logoff Events';       Success = $true;  Failure = $true  }
     [pscustomobject]@{ Name = 'Other Object Access Events';      Success = $true;  Failure = $true  }
     [pscustomobject]@{ Name = 'Removable Storage';               Success = $true;  Failure = $true  }
+    # Lateral movement over SMB (PsExec, admin shares): 5140 shows which
+    # share was opened, 5145 which file or named pipe (ADMIN$\PSEXESVC.exe,
+    # IPC$\svcctl). Not noisy here: a workstation only has ADMIN$, C$ and
+    # IPC$. (Detailed File Share is off on the DC, where every Group Policy
+    # refresh reads SYSVOL.)
+    [pscustomobject]@{ Name = 'File Share';                      Success = $true;  Failure = $true  }
+    [pscustomobject]@{ Name = 'Detailed File Share';             Success = $true;  Failure = $true  }
     [pscustomobject]@{ Name = 'Audit Policy Change';             Success = $true;  Failure = $true  }
     [pscustomobject]@{ Name = 'Authentication Policy Change';    Success = $true;  Failure = $false }
     [pscustomobject]@{ Name = 'MPSSVC Rule-Level Policy Change'; Success = $true;  Failure = $true  }
@@ -79,7 +87,7 @@ $AuditSettings = @(
     [pscustomobject]@{ Name = 'Security System Extension';       Success = $true;  Failure = $false }
     [pscustomobject]@{ Name = 'System Integrity';                Success = $true;  Failure = $true  }
     # Left off on purpose (noisy on workstations): Sensitive Privilege Use,
-    # Process Termination, Detailed File Share, Filtering Platform Connection.
+    # Process Termination, Filtering Platform Connection.
 )
 
 # Registry-based policy values: Key, ValueName, Type, Value.
