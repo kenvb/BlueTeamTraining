@@ -90,8 +90,10 @@ function Find-SysmonExe {
     # System32\Sysmon.exe cannot configure a Sysinternals Sysmon64 service,
     # and the other way round.
     param($Service)
-    $path = [Environment]::ExpandEnvironmentVariables(
-        ($Service.PathName -replace '^"([^"]+)".*$', '$1') -replace '^(\S+\.exe).*$', '$1')
+    # Compute the path first: inside a method call the commas of -replace
+    # would be read as extra method arguments.
+    $servicePath = ($Service.PathName -replace '^"([^"]+)".*$', '$1') -replace '^(\S+\.exe).*$', '$1'
+    $path = [Environment]::ExpandEnvironmentVariables($servicePath)
     if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
     return $null
 }

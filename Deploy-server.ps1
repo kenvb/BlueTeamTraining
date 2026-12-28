@@ -2229,9 +2229,11 @@ function Enable-LabSysmon {
         # the built-in feature was not available. Configure it with the
         # service's own program; the built-in sysmon.exe cannot configure
         # a Sysinternals Sysmon service, and the other way round.
-        $sysmonExecutable = [Environment]::ExpandEnvironmentVariables(
+        # Compute the path first: inside a method call the commas of
+        # -replace would be read as extra method arguments.
+        $servicePath =
             ($existingService.PathName -replace '^"([^"]+)".*$', '$1') -replace '^(\S+\.exe).*$', '$1'
-        )
+        $sysmonExecutable = [Environment]::ExpandEnvironmentVariables($servicePath)
 
         if (-not (Test-Path -LiteralPath $sysmonExecutable -PathType Leaf)) {
             throw (
