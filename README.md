@@ -172,12 +172,16 @@ index=main | stats count by host, source
 | `Install-SplunkForwarder.ps1` | DC, victim | Install and configure the Splunk forwarder |
 | `Install-SysmonClient.ps1` | Victim, DC | Install Sysmon (on the DC only when the built-in Sysmon is missing) |
 | `update-sysmonconfig.ps1` | DC | Apply a newer Sysmon configuration |
+| `Test-LabHealth.ps1` | Any | Check a machine for common problems (read-only) |
 
 All scripts can be run again safely and have full help:
 `Get-Help .\<script>.ps1 -Full`.
 
 For remote access from home to Proxmox and Splunk, see
 [TAILSCALE-SETUP.md](TAILSCALE-SETUP.md).
+
+Something not working? See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and run
+`.\Test-LabHealth.ps1` on the machine with the problem.
 
 **Tip:** snapshot the three VMs and the Splunk container once setup is done, so
 you can reset after each exercise.

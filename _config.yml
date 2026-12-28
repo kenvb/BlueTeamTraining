@@ -1,7 +1,7 @@
 # GitHub Pages site for the lab guides (README.md, SPLUNK-SETUP.md,
-# TAILSCALE-SETUP.md). Built by GitHub's own Jekyll; the .md files need no
-# front matter: titles come from their first heading and README.md becomes
-# the home page.
+# TAILSCALE-SETUP.md, TROUBLESHOOTING.md). Built by GitHub's own Jekyll; the
+# .md files need no front matter: titles come from their first heading and
+# README.md becomes the home page.
 
 title: BlueTeamTraining
 description: Blue-team Active Directory lab with Splunk, on Proxmox
@@ -67,6 +67,11 @@ defaults:
     values:
       title: Remote access (Tailscale)
       nav_order: 3
+  - scope:
+      path: TROUBLESHOOTING.md
+    values:
+      title: Troubleshooting
+      nav_order: 6
 
   # Assignments: Dutch files under "Opdrachten (NL)", *-en.md files under
   # "Assignments (EN)". Titles are set here so the sidebar follows the file
